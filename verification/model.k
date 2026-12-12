@@ -57,6 +57,7 @@ fn main() {
     for i in 480 { membership(i); }
     snapshot_cases();
     lease_cases();
+    renewal_cases();
 }
 // Short, independent protobuf fixtures. Range failure distinguishes a missing
 // key from an existing key whose last write was at revision one.
@@ -261,5 +262,53 @@ fn lease_cases() {
             let post = if want { dst.len >= 2 && dst[0] == 8 } else { dst[..] == "old" };
             law(index, want, ok, post); index += 1;
         } } }
+    }
+}
+fn renewal_cases() {
+    var index = 4031;
+    for sent in [999, 1000, 2999, 3000] { for delay in [-1, 0, 1, 999, 1000, 1999, 2000, 3000] { for fault in 10 {
+        var item = kv_etcd::Renewal { 9, 3, 1000, 3000, 1, 2, 4 };
+        var response = kv_etcd::Lease { source: kv_etcd::Identity { cluster: 1, member: 3, term: 5, .. }, id: 9, ttl: 3, granted: 3, exists: true };
+        if fault == 1 { response.source.cluster = 2; }
+        if fault == 2 { response.source.member = 0; }
+        if fault == 3 { response.source.term = 3; }
+        if fault == 4 { response.id = 10; }
+        if fault == 5 { response.ttl = 0; }
+        if fault == 6 { response.exists = false; }
+        if fault == 7 { response.ttl = 1; }
+        if fault == 8 { response.ttl = 9000000001; }
+        if fault == 9 { response.source.term = 4; }
+        let received = sent + delay;
+        let rc = kv_etcd::confirm_renewal(1, sent, received, response, item);
+        let want = sent >= 1000 && delay >= 0 && received < 3000 && (fault == 0 || fault == 9 || (fault == 7 && delay < 1000));
+        var post = item.id == 9 && item.count == 1 && item.member == 2 && item.term == 4 && item.due == 1000 && item.expires == 3000 && item.ttl == 3;
+        if want {
+            post = item.count == 2 && item.id == 9 && item.member == 3 && item.term == response.source.term && item.ttl == response.ttl;
+            post = post && item.due == sent + (if fault == 7 { 333 } else { 1000 }) && item.expires == sent + (if fault == 7 { 1000 } else { 3000 });
+        }
+        law(index, want, rc == 0, post); index += 1;
+    } } }
+    for a in 4 { for b in 4 { for c in 4 { for now in [0, 999, 1000, 2999, 3000, 4000] {
+        var items: kv_etcd::Renewal[3] = [default<kv_etcd::Renewal>(); 3];
+        let times = [a, b, c];
+        for i in 3 {
+            items[i].id = i + 1;
+            if times[i] != 0 { items[i].ttl = 3; items[i].count = 1; items[i].due = 1000 * times[i]; items[i].expires = items[i].due + 2000; }
+        }
+        let choice = kv_etcd::select_renewal(items, now);
+        let expected = if a <= b && a <= c { 0 } else if b <= c { 1 } else { 2 };
+        var live = true;
+        for t in times { if (t == 1 && now >= 3000) || (t == 2 && now >= 4000) { live = false; } }
+        let post = if live { choice == expected } else { choice == -13 };
+        law(index, live, choice >= 0, post); index += 1;
+    } } } }
+    for bits in 16 {
+        var group = [kv_etcd::Renewal { id: 1, .. }, kv_etcd::Renewal { id: 2, .. }];
+        if (bits & 1) != 0 { group[1].id = 1; }
+        if (bits & 2) != 0 { group[0].id = 0; }
+        if (bits & 4) != 0 { group[0].due = 1; }
+        if (bits & 8) != 0 { group[1].count = -1; }
+        let result = kv_etcd::select_renewal(group, 0);
+        law(index, bits == 0, result >= 0, result == (if bits == 0 { 0 } else { -1 })); index += 1;
     }
 }

@@ -8,6 +8,7 @@ import .internal.h2;
 import .internal.codec_protobuf;
 struct Cursor { revision: i64 = 0, exists: bool = false }
 fn etcd_diagnostic(code: i64) -> const u8[:] {
+    if code == 13 { return "lease missing or renewal deadline passed"; }
     if code == 10 { return "incomplete or inconsistent snapshot"; } if code == 11 { return "snapshot checksum mismatch"; } if code == 12 { return "snapshot publication failed"; }
     if code == 0 { return "ok"; } if code == 1 { return "bad request or protobuf"; } if code == 2 { return "wrong watch, key or cluster"; } if code == 3 { return "canceled or compacted"; } if code == 4 { return "fragment requires reassembly"; } if code == 5 { return "stale revision"; } if code == 6 { return "RPC failed, reconcile before retry"; } if code == 7 { return "comparison failed"; } return "watch closed or malformed";
 }
@@ -188,8 +189,9 @@ fn compare_pair(fd: i64, key: const u8[:], expected: i64, value: const u8[:], ot
 // One live bidirectional Watch stream per fresh, caller-owned connection.
 // On any nonzero return discard the stream and close its socket.
 struct Watch {
-    fd:        i64 = 0, key: u8[..4096] = "", settings: bool = false, headers: bool = false, created: bool = false,
-    compacted: i64 = 0,
+    fd:        i64  = 0, key: u8[..4096] = "", settings: bool = false, headers: bool = false, created: bool = false,
+    compacted: i64  = 0,
+    account:   bool = false, connection: i64 = 65535, window: i64 = 65535, initial: i64 = 65535,
 }
 fn start_watch(fd: i64, key: const u8[:], from: i64, ms: i64, w: Watch&) -> i64 {
     let until = h2::deadline(ms);
@@ -215,6 +217,10 @@ fn read_frame(w: Watch&, until: i64, pending: u8[>..]&, snapshot: bool = false) 
             let pos = j * 6; let id = (data[pos] as i64) * 256 + data[pos + 1];
             var v = 0; for k in 4 { v = v * 256 + data[pos + 2 + k]; }
             if id == 2 || (id == 4 && v > 2147483647) || (id == 5 && (v < 16384 || v > 16777215)) { return 8; }
+            if w.account && id == 4 {
+                if w.window + v - w.initial > 2147483647 { return 8; }
+                w.window += v - w.initial; w.initial = v;
+            }
         }
         h2::frame(ack, 4, 1, 0, ""); w.settings = true;
     } else if kind == 6 {
@@ -222,6 +228,11 @@ fn read_frame(w: Watch&, until: i64, pending: u8[>..]&, snapshot: bool = false) 
         if (flags & 1) == 0 { h2::frame(ack, 6, 1, 0, data); }
     } else if kind == 8 {
         if n != 4 || ((data[0] & 127) == 0 && data[1] == 0 && data[2] == 0 && data[3] == 0) { return 8; }
+        if w.account {
+            var inc = (data[0] & 127) as i64; for j in 1..4 { inc = inc * 256 + data[j]; }
+            if stream == 0 { w.connection += inc; } else { w.window += inc; }
+            if w.connection > 2147483647 || w.window > 2147483647 { return 8; }
+        }
     } else if kind == 1 {
         var status: i64 = -1;
         if snapshot && w.headers && stream == 1 && flags == 5 {
@@ -768,4 +779,124 @@ fn put_leased(fd: i64, key: const u8[:], value: const u8[:], id: i64, ms: i64, r
     if key.len == 0 || key.len > 4096 || value.len > 16370 || id < 1 { return 1; }
     var msg = str(""); blob(msg, 10, key); blob(msg, 18, value); msg.push(24); codec_protobuf::put(msg, id as u64);
     return mutation(fd, "Put", msg, ms, revision);
+}
+
+// Times are monotonic milliseconds. A renewal starts unconfirmed and due now.
+struct Renewal {
+    id:     i64 = 0, ttl: i64 = 0, due: i64 = 0, expires: i64 = 0, count: i64 = 0,
+    member: u64 = 0, term: u64 = 0,
+}
+struct Keeper {
+    cluster:     u64 = 0, channel: Watch = Watch { .. }, index: i64 = 0,
+    connections: i64 = 0, failures: i64 = 0,
+}
+fn close_keeper(k: Keeper&) {
+    if k.channel.fd > 0 { net::close(k.channel.fd); }
+    k.channel = Watch { .. };
+}
+fn select_renewal(items: const Renewal[:], now: i64) -> i64 {
+    if now < 0 || items.len < 1 || items.len > 256 { return -1; }
+    var pick = 0;
+    for i in items.len {
+        let item = items[i];
+        if item.id <= 0 || item.count < 0 || item.due < 0 || item.expires < 0 { return -1; }
+        for j in i { if items[j].id == item.id { return -1; } }
+        if item.count == 0 {
+            if item.due != 0 || item.expires != 0 || item.ttl != 0 { return -1; }
+        } else {
+            if item.due >= item.expires || item.ttl <= 0 || item.ttl > 9000000000 { return -1; }
+            if now >= item.expires { return -13; }
+        }
+        if item.due < items[pick].due { pick = i; }
+    }
+    return pick;
+}
+fn confirm_renewal(cluster: u64, sent: i64, received: i64, reply: const Lease&, item: Renewal&) -> i64 {
+    if cluster == 0 || item.id <= 0 || item.count < 0 || item.count == 9223372036854775807 || sent < 0 || received < sent || sent < item.due { return 1; }
+    if reply.id != item.id || reply.source.cluster != cluster || reply.source.member == 0 || reply.source.term == 0 { return 2; }
+    if reply.source.term < item.term { return 5; }
+    if !reply.exists || reply.ttl <= 0 { return 13; }
+    if reply.ttl > 9000000000 || sent > 9223372036854775807 - reply.ttl * 1000 { return 1; }
+    let duration = reply.ttl * 1000;
+    if received >= sent + duration || (item.count != 0 && received >= item.expires) { return 13; }
+    item = Renewal { item.id, reply.ttl, sent + duration / 3, sent + duration, item.count + 1, reply.source.member, reply.source.term };
+    return 0;
+}
+// A single outstanding request prevents ambiguous response attribution.
+fn pulse(w: Watch&, id: i64, cluster: u64, ms: i64, reply: Lease&) -> i64 {
+    let until = h2::deadline(ms);
+    if w.fd <= 0 || until == 0 || id <= 0 || cluster == 0 { return 1; }
+    var msg = str(""); var packet = str(""); var wire = str(""); var pending = str("");
+    if !lease_request("LeaseKeepAlive", id, 0, false, msg) || etcd_rpc::encode(msg, 64, packet) != 0 { return 1; }
+    if !w.account {
+        if w.headers || w.settings || !h2::request_bytes("/etcdserverpb.Lease/LeaseKeepAlive", packet, wire, false) { return 1; }
+        w.account = true;
+    } else {
+        for j in 128 {
+            if w.connection >= packet.len && w.window >= packet.len { break; }
+            let rc = read_frame(w, until, pending); if rc != 0 { return rc; }
+            if pending.len != 0 { return 8; }
+        }
+        if w.connection < packet.len || w.window < packet.len { return 8; }
+        h2::frame(wire, 0, 0, 1, packet);
+    }
+    if !h2::send(w.fd, until, wire) { return 6; }
+    w.window -= packet.len; w.connection -= packet.len;
+    for j in 256 {
+        let rc = read_frame(w, until, pending); if rc != 0 { return rc; }
+        if pending.len < 5 { continue; }
+        if pending[0] != 0 { return 8; }
+        var n = 0; for i in 1..5 { n = n * 256 + pending[i]; }
+        if n > 4096 || pending.len > n + 5 { return 8; }
+        if pending.len == n + 5 {
+            var keys: LeaseKey[>..] = [];
+            var parsed = Lease { source: Identity { cluster: cluster, .. }, .. };
+            let result = decode_lease("LeaseKeepAlive", id, false, pending[5..], parsed, keys);
+            if result != 0 { return result; }
+            reply = parsed; return 0;
+        }
+    }
+    return 8;
+}
+fn next_renewal(nodes: const Endpoint[:], ms: i64, k: Keeper&, items: Renewal[:]) -> i64 {
+    if nodes.len < 1 || nodes.len > 32 || ms < 1 || ms > 60000 || k.cluster == 0 || k.index < 0 || k.index >= nodes.len { return 1; }
+    for node in nodes { if node.host.len == 0 || contains(node.host, 0) || node.port <= 0 || node.port > 65535 { return 1; } }
+    let index = select_renewal(items, clock_ns() / 1000000); if index < 0 { if index == -13 { close_keeper(k); } return -index; }
+    var limit: i64 = 9223372036854775807;
+    for item in items { if item.count > 0 { limit = min(limit, item.expires); } }
+    loop {
+        let now = clock_ns() / 1000000;
+        if now >= limit { close_keeper(k); return 13; }
+        let wait = min(items[index].due, limit) - now; if wait <= 0 { break; }
+        sleep_ms(min(wait, 60000));
+    }
+    for attempt in 2 * nodes.len + 1 {
+        var now = clock_ns() / 1000000; if now >= limit { close_keeper(k); return 13; }
+        if k.channel.fd == 0 {
+            let node = nodes[k.index];
+            let fd = net::connect_tcp(node.host, node.port, min(ms, limit - now) as i32);
+            if fd > 0 { k.channel = Watch { fd: fd, .. }; k.connections += 1; }
+        }
+        var rc = 6;
+        if k.channel.fd > 0 {
+            now = clock_ns() / 1000000; if now >= limit { close_keeper(k); return 13; }
+            var reply = Lease { .. };
+            rc = pulse(k.channel, items[index].id, k.cluster, min(ms, limit - now), reply);
+            if rc == 0 {
+                let ack = clock_ns() / 1000000;
+                if ack >= limit { close_keeper(k); return 13; }
+                rc = confirm_renewal(k.cluster, now, ack, reply, items[index]);
+                if rc == 0 { return 0; }
+            }
+        }
+        close_keeper(k); k.failures += 1;
+        if rc != 6 && rc != 8 && rc != 5 { return rc; }
+        k.index = (k.index + 1) % nodes.len;
+    }
+    return if clock_ns() / 1000000 >= limit { 13 } else { 6 };
+}
+fn renew_batch(nodes: const Endpoint[:], ms: i64, k: Keeper&, items: Renewal[:], steps: i64) -> i64 {
+    if steps < 1 || steps > 1000000 { return 1; }
+    for i in steps { let rc = next_renewal(nodes, ms, k, items); if rc != 0 { return rc; } }
+    return 0;
 }

@@ -4,6 +4,7 @@ import kv_etcd from "..";
 fn main() {
     snapshot_checks();
     lease_checks();
+    stream_checks();
     member_checks();
     cluster_reads();
     conditional();
@@ -162,5 +163,32 @@ fn lease_checks() {
         let rc = kv_etcd::lease_ttl(fd, 9, 1000, state, keys, raw);
         if i == 0 { assert(rc == 0 && state.id == 9 && state.ttl == 1 && keys.len == 2 && raw[keys[0].start..keys[0].stop] == "k\0ey"); }
         else { assert(rc != 0 && state.id == 99 && keys.len == 0 && raw[..] == "old"); }
+    }
+}
+fn stream_checks() {
+    let headers = "\0\0\x06\x04\0\0\0\0\0\0\x04\0\0\0\x07\0\0\x0e\x01\x04\0\0\0\x01\x88\x5f\x8b\x1d\x75\xd0\x62\x0d\x26\x3d\x4c\x4d\x65\x64";
+    let packet = "\0\0\0\0\x0e\x0a\x08\x08\x01\x10\x02\x18\x03\x20\x04\x10\x09\x18\x06";
+    let listener = net::listen_tcp("127.0.0.1", 0); assert(listener > 0); defer net::close(listener);
+    for i in 9 {
+        let fd = net::connect_tcp("127.0.0.1", net::local_port(listener), 1000); assert(fd > 0); defer net::close(fd);
+        let peer = net::accept(listener, 1000); assert(peer > 0); defer net::close(peer);
+        var ch = kv_etcd::Watch { fd: fd, .. }; var lease = kv_etcd::Lease { .. };
+        let first = str(headers, data_frame(packet[..3]), data_frame(packet[3..]));
+        assert(net::write_all(peer, first));
+        assert(kv_etcd::pulse(ch, 9, 1, 1000, lease) == 0 && lease.ttl == 6 && ch.window == 0 && ch.connection == 65528);
+        var wire = str("\0\0\x04\x08\0\0\0\0\x01\0\0\0\x07");
+        var second = str(packet); second[16] = 10;
+        if i == 1 { wire[12] = 0; }
+        if i == 2 { wire.clear(); }
+        if i == 3 { second[16] = 9; }
+        if i == 4 { second[8] = 2; }
+        if i == 5 { second[0] = 1; }
+        if i == 6 { second.append(packet); }
+        if i == 7 { second.pop(); }
+        if i == 8 { wire.append("\0\0\x04\x08\0\0\0\0\0\x7f\xff\xff\xff"); }
+        wire.append(data_frame(second)); assert(net::write_all(peer, wire) && net::shutdown_write(peer));
+        let rc = kv_etcd::pulse(ch, 10, 1, 1000, lease);
+        if i == 0 { assert(rc == 0 && lease.id == 10 && ch.window == 0 && ch.connection == 65521); }
+        else { assert(rc != 0 && lease.id == 9 && lease.ttl == 6); }
     }
 }
