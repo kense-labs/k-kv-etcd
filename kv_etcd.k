@@ -19,25 +19,30 @@ fn fields(s: const u8[:], out: codec_protobuf::Field[>..]&) -> bool {
     for f in out { if f.number < 11 { let bit = 1 << f.number; if (seen & bit) != 0 { return false; } seen |= bit; } }
     return true;
 }
-struct Change { revision: i64 = 0, present: bool = false, start: i64 = 0, end: i64 = 0 }
-fn decode_change(key: const u8[:], s: const u8[:], f: codec_protobuf::Field, out: Change&) -> i64 {
+struct Change { revision: i64 = 0, present: bool = false, start: i64 = 0, end: i64 = 0, key: i64 = 0, stop: i64 = 0 }
+fn decode_change(key: const u8[:], s: const u8[:], f: codec_protobuf::Field, out: Change&, prefix: bool = false) -> i64 {
     if f.wire != 2 || f.payload < 0 || f.payload > f.stop || f.stop > s.len { return 1; }
     let event = s[f.payload..f.stop]; var ev: codec_protobuf::Field[>..] = []; if !fields(event, ev) { return 1; }
     var removed = false; var revision: i64 = 0; var matched = false; var start = 0; var end = 0;
+    var first = 0; var stop = 0;
     for item in ev {
         if item.number == 1 { if item.wire != 0 || item.bits > 1 { return 1; } removed = item.bits == 1; }
         if item.number == 2 {
             if item.wire != 2 { return 1; }
             let kv = event[item.payload..item.stop]; var parts: codec_protobuf::Field[>..] = []; if !fields(kv, parts) { return 1; }
             for part in parts {
-                if part.number == 1 { matched = part.wire == 2 && kv[part.payload..part.stop] == key; }
+                if part.number == 1 {
+                    if part.wire != 2 || part.stop - part.payload > 4096 { return 1; }
+                    first = f.payload + item.payload + part.payload; stop = f.payload + item.payload + part.stop;
+                    matched = if prefix { stop - first >= key.len && s[first..first + key.len] == key } else { s[first..stop] == key };
+                }
                 if part.number == 3 { if part.wire != 0 || part.bits > 9223372036854775807 { return 1; } revision = part.bits as i64; }
                 if part.number == 5 { if part.wire != 2 { return 1; } start = f.payload + item.payload + part.payload; end = f.payload + item.payload + part.stop; }
             }
         }
     }
     if !matched { return 2; }
-    out = Change { revision, !removed, start, end }; return 0;
+    out = Change { revision, !removed, start, end, first, stop }; return 0;
 }
 fn watch_key(key: const u8[:], id: i64, s: const u8[:], cursor: Cursor&, value: u8[>..]&) -> i64 {
     if key.len == 0 || id < 0 || cursor.revision < 0 || s.len > 4194304 { return 1; }
@@ -91,13 +96,21 @@ fn less(a: const u8[:], b: const u8[:]) -> bool {
     return a.len < b.len;
 }
 fn decode_range(key: const u8[:], end: const u8[:], raw: const u8[:], rows: Entry[>..]&, revision: i64&) -> i64 {
-    if key.len == 0 || (end.len != 0 && !less(key, end)) || raw.len > 65530 { return 1; }
+    var meta = PageMeta { .. };
+    return decode_page(key, end, raw, rows, revision, meta, 0);
+}
+struct PageMeta { id: Identity = Identity { .. }, total: i64 = 0, more: bool = false }
+fn decode_page(key: const u8[:], end: const u8[:], raw: const u8[:], rows: Entry[>..]&, revision: i64&, meta: PageMeta&, limit: i64) -> i64 {
+    let unbounded = limit > 0 && end == "\0";
+    var result = PageMeta { .. };
+    if key.len == 0 || (end.len != 0 && !unbounded && !less(key, end)) || raw.len > 65530 { return 1; }
     var fs: codec_protobuf::Field[>..] = []; var offset = 0;
     if codec_protobuf::parse_message(raw, 0, fs, offset) != 0 { return 1; }
     var pending: Entry[>..] = []; var rv = 0; var count = 0; var counted = false; var more = false;
     for f in fs {
         if f.number == 1 {
             if f.wire != 2 || rv != 0 { return 1; }
+            if limit > 0 && !parse_identity(raw[f.payload..f.stop], result.id) { return 1; }
             rv = header_revision(raw[f.payload..f.stop]); if rv <= 0 { return 1; }
         } else if f.number == 2 {
             if f.wire != 2 || pending.len >= 256 { return 1; }
@@ -119,22 +132,26 @@ fn decode_range(key: const u8[:], end: const u8[:], raw: const u8[:], rows: Entr
             if record.key == 0 || record.modified <= 0 { return 1; }
             let actual = raw[record.key..record.key_end];
             if end.len == 0 { if actual != key { return 2; } }
-            else if less(actual, key) || !less(actual, end) { return 2; }
+            else if less(actual, key) || (!unbounded && !less(actual, end)) { return 2; }
             if pending.len > 0 {
                 let prev = pending[pending.len - 1];
                 if !less(raw[prev.key..prev.key_end], actual) { return 1; }
             }
             pending.push(record);
         } else if f.number == 3 {
-            if more || f.wire != 0 || f.bits != 0 { return 1; } more = true;
+            if more || f.wire != 0 || f.bits > 1 { return 1; } more = true; result.more = f.bits == 1;
         } else if f.number == 4 {
-            if counted || f.wire != 0 || f.bits > 256 { return 1; }
+            if counted || f.wire != 0 || f.bits > 9223372036854775807 { return 1; }
             count = f.bits as i64; counted = true;
         }
     }
-    if rv <= 0 || count != pending.len { return 1; }
+    if rv <= 0 { return 1; }
+    if result.more {
+        if limit <= 0 || pending.len != limit || count <= pending.len { return 1; }
+    } else if count != pending.len || (limit > 0 && count > limit) { return 1; }
     if rv < revision { return 5; }
     for record in pending { if record.modified > rv { return 1; } }
+    result.total = count; meta = result;
     rows.clear(); rows.append(pending); revision = rv; return 0;
 }
 fn scan(fd: i64, key: const u8[:], end: const u8[:], ms: i64, rows: Entry[>..]&, raw: u8[>..]&, revision: i64&) -> i64 {
@@ -1029,6 +1046,7 @@ fn secure_lease(fd: i64, auth: const Credentials&, method: const u8[:], id: i64,
 }
 
 root struct SecureStream {
+    prefix:    bool          = false,
     authority: u8[..260]     = "",
     batch:     u8[>..]       = [], changes: Change[>..] = [], pos: i64 = 0,
     w:         Watch         = Watch { .. },
@@ -1039,7 +1057,7 @@ root struct SecureStream {
 }
 fn reset_stream(s: SecureStream&) {
     crypto_tls::reset(s.io.channel); s.io.pos = 0; s.io.pending.clear();
-    s.authority = ""; s.pos = 0; s.batch.clear(); s.changes.clear(); s.pending.clear(); s.w = Watch { .. }; s.cluster = 0; s.floor = 0;
+    s.prefix = false; s.authority = ""; s.pos = 0; s.batch.clear(); s.changes.clear(); s.pending.clear(); s.w = Watch { .. }; s.cluster = 0; s.floor = 0;
 }
 fn secure_watch(fd: i64, auth: const Credentials&, key: const u8[:], from: i64, cluster: u64, ms: i64, s: SecureStream&) -> i64 {
     if s.w.fd != 0 || cluster == 0 || key.len == 0 || key.len > 4096 || from < 1 { return 1; }
@@ -1090,7 +1108,7 @@ fn deliver_event(s: SecureStream&, cursor: Cursor&, value: u8[>..]&) -> i64 {
 }
 fn secure_next(s: SecureStream&, ms: i64, cursor: Cursor&, value: u8[>..]&) -> i64 {
     let until = h2::deadline(ms);
-    if s.w.fd <= 0 || s.floor < 1 || until == 0 { return 1; }
+    if s.prefix || s.w.fd <= 0 || s.floor < 1 || until == 0 { return 1; }
     let rc = receive_event(s, until, cursor, value);
     if rc != 0 {
         let compacted = s.w.compacted; reset_stream(s); s.w.compacted = compacted;
@@ -1145,4 +1163,189 @@ fn secure_refresh(fd: i64, auth: const Credentials&, key: const u8[:], cluster: 
     let rc = secure_read(fd, auth, key, ms, point, value);
     if rc != 0 { return rc; }
     cursor = Cursor { point.revision, point.modified != 0 }; return 0;
+}
+
+// A completed response may contain several revisions or several keys at one revision.
+root struct PrefixBatch {
+    source:    Identity    = Identity { .. },
+    created:   bool        = false,
+    fragments: i64         = 0,
+    rows:      Change[>..] = [],
+    raw:       u8[>..]     = [],
+}
+fn prefix_end(prefix: const u8[:], out: u8[>..]&) -> bool {
+    if prefix.len == 0 || prefix.len > 4096 { return false; }
+    var n = prefix.len;
+    while n > 0 && prefix[n - 1] == 255 { n -= 1; }
+    var end = str(prefix[..n]);
+    if n == 0 { end.push(0); } else { end[n - 1] += 1; }
+    out.clear(); out.append(end); return true;
+}
+fn secure_prefix(fd: i64, auth: const Credentials&, prefix: const u8[:], from: i64, cluster: u64, ms: i64, s: SecureStream&) -> i64 {
+    var end = str("");
+    if s.w.fd != 0 || cluster == 0 || from < 1 || !prefix_end(prefix, end) { return 1; }
+    var create = str(""); blob(create, 10, prefix); blob(create, 18, end);
+    create.push(24); codec_protobuf::put(create, from as u64); create.append("\x38\x01\x40\x01");
+    var input = str(""); blob(input, 10, create);
+    let rc = secure_start(s.io, fd, auth, "/etcdserverpb.Watch/Watch", input, h2::deadline(ms), false);
+    if rc != 0 { reset_stream(s); return rc; }
+    s.w = Watch { fd, prefix, .. }; s.cluster = cluster; s.floor = from; s.prefix = true; return 0;
+}
+// Private staging area, discarded on error. 14 means the response continues.
+fn prefix_piece(s: SecureStream&, msg: const u8[:], previous: i64, stage: PrefixBatch&) -> i64 {
+    if msg.len > 4194304 - stage.raw.len || stage.fragments >= 1024 { return 8; }
+    var id = Identity { .. }; var fs: codec_protobuf::Field[>..] = [];
+    if !fields(msg, fs) { return 1; }
+    var created = false; var canceled = false; var compacted = 0; var matched = false; var more = false;
+    let before = stage.rows.len;
+    for f in fs {
+        if f.number == 1 && (f.wire != 2 || !parse_identity(msg[f.payload..f.stop], id)) { return 1; }
+        if f.number == 2 { matched = f.wire == 0 && f.bits == 1; }
+        if f.number == 3 || f.number == 4 || f.number == 7 {
+            if f.wire != 0 || f.bits > 1 { return 1; }
+            if f.number == 3 { created = f.bits == 1; }
+            if f.number == 4 { canceled = f.bits == 1; }
+            if f.number == 7 { more = f.bits == 1; }
+        }
+        if f.number == 5 { if f.wire != 0 || f.bits > 9223372036854775807 { return 1; } compacted = f.bits as i64; }
+        if f.number == 11 {
+            if stage.rows.len >= 16384 { return 8; }
+            var row = Change { .. }; let rc = decode_change(s.w.key, msg, f, row, true);
+            if rc != 0 { return rc; }
+            if row.revision <= previous || row.revision < s.floor { return 5; }
+            if stage.rows.len > 0 && row.revision < stage.rows[stage.rows.len - 1].revision { return 5; }
+            row.start += stage.raw.len; row.end += stage.raw.len;
+            row.key += stage.raw.len; row.stop += stage.raw.len;
+            stage.rows.push(row);
+        }
+    }
+    if !matched || id.cluster != s.cluster { return 2; }
+    if canceled || compacted > 0 { s.w.compacted = compacted; return 3; }
+    if created == s.w.created || (created && (more || stage.rows.len != 0)) { return 8; }
+    if (more || before != 0) && stage.rows.len == before { return 8; }
+    if before != 0 && (stage.source.member != id.member || stage.source.term != id.term || stage.source.revision != id.revision) { return 2; }
+    if stage.rows.len != 0 && stage.rows[stage.rows.len - 1].revision > id.revision { return 5; }
+    stage.raw.append(msg); stage.source = id; stage.created = created; stage.fragments += 1;
+    return if more { 14 } else { 0 };
+}
+fn secure_prefix_next(s: SecureStream&, ms: i64, revision: i64&, batch: PrefixBatch&) -> i64 {
+    let until = h2::deadline(ms);
+    if !s.prefix || s.w.fd <= 0 || until == 0 || revision < 0 { return 1; }
+    var stage = PrefixBatch { .. };
+    let rc = prefix_receive(s, until, revision, stage);
+    if rc != 0 {
+        let compacted = s.w.compacted; reset_stream(s); s.w.compacted = compacted; return rc;
+    }
+    batch.raw.clear(); batch.raw.append(stage.raw); batch.rows.clear(); batch.rows.append(stage.rows);
+    batch.source = stage.source; batch.created = stage.created; batch.fragments = stage.fragments;
+    if batch.rows.len > 0 { revision = batch.rows[batch.rows.len - 1].revision; }
+    s.w.created = true; return 0;
+}
+fn prefix_receive(s: SecureStream&, until: i64, previous: i64, stage: PrefixBatch&) -> i64 {
+    for step in 8192 {
+        if s.pending.len >= 5 {
+            if s.pending[0] != 0 { return 8; }
+            var n = 0; for j in 4 { n = n * 256 + s.pending[1 + j]; }
+            if n > 4194304 - stage.raw.len { return 8; }
+            if s.pending.len >= 5 + n {
+                let rc = prefix_piece(s, s.pending[5..5 + n], previous, stage);
+                if rc != 0 && rc != 14 { return rc; }
+                let tail = str(s.pending[5 + n..]); s.pending.clear(); s.pending.append(tail);
+                if rc == 0 { return 0; }
+                continue;
+            }
+        }
+        let rc = stream_frame(s.io, s.w, until, s.pending, false);
+        if rc != 0 { return rc; }
+    }
+    return 8;
+}
+fn secure_pair(fd: i64, auth: const Credentials&, key: const u8[:], expected: i64, value: const u8[:], other: const u8[:], second: const u8[:], ms: i64, prior: Identity&) -> i64 {
+    if key.len == 0 || key.len > 4096 || other.len == 0 || other.len > 4096 || key == other || expected < 0 || value.len > 16370 || second.len > 16370 || prior.cluster == 0 || prior.revision < 0 { return 1; }
+    var compare = str("\x10\x02"); blob(compare, 26, key); compare.push(48); codec_protobuf::put(compare, expected as u64);
+    var msg = str(""); blob(msg, 10, compare); write_op(msg, key, value); write_op(msg, other, second);
+    var raw = str(""); let rc = secure_rpc(fd, auth, "/etcdserverpb.KV/Txn", msg, ms, raw);
+    if rc != 0 { return rc; }
+    return accept_pair(raw, expected, prior);
+}
+fn accept_pair(raw: const u8[:], expected: i64, prior: Identity&) -> i64 {
+    var fs: codec_protobuf::Field[>..] = []; var pos = 0;
+    if codec_protobuf::parse_message(raw, 0, fs, pos) != 0 { return 1; }
+    var id = Identity { .. }; var ok = false; var count = 0; var revision = 0;
+    for f in fs {
+        if f.number == 1 {
+            if f.wire != 2 || id.cluster != 0 || !parse_identity(raw[f.payload..f.stop], id) { return 1; }
+        } else if f.number == 2 {
+            if f.wire != 0 || ok || f.bits != 1 { return 1; }
+            ok = true;
+        } else if f.number == 3 {
+            var op: codec_protobuf::Field[>..] = []; let part = raw[f.payload..f.stop];
+            if f.wire != 2 || !fields(part, op) || op.len != 1 || op[0].number != 2 || op[0].wire != 2 { return 1; }
+            let rv = header_revision_of_put(part[op[0].payload..op[0].stop]);
+            if rv <= 0 || (count != 0 && rv != revision) { return 1; }
+            revision = rv; count += 1;
+        } else { return 1; }
+    }
+    if id.cluster == 0 || id.cluster != prior.cluster { return 2; }
+    if id.term < prior.term || id.revision < prior.revision { return 5; }
+    if !ok { return if count == 0 { 7 } else { 1 }; }
+    if count != 2 || revision != id.revision || revision <= prior.revision || revision <= expected { return 1; }
+    prior = id; return 0;
+}
+fn header_revision_of_put(raw: const u8[:]) -> i64 {
+    var fs: codec_protobuf::Field[>..] = [];
+    if !fields(raw, fs) || fs.len != 1 || fs[0].number != 1 || fs[0].wire != 2 { return 0; }
+    return header_revision(raw[fs[0].payload..fs[0].stop]);
+}
+
+struct ListCursor {
+    cluster:   u64,
+    prefix:    u8[..4096],
+    revision:  i64        = 0,
+    remaining: i64        = -1,
+    next_key:  u8[..4097] = "",
+    done:      bool       = false,
+}
+fn list_bounds(cursor: const ListCursor&, limit: i64, start: u8[>..]&, end: u8[>..]&) -> bool {
+    if cursor.cluster == 0 || cursor.done || limit < 1 || limit > 256 || !prefix_end(cursor.prefix, end) { return false; }
+    if cursor.revision == 0 {
+        if cursor.next_key.len != 0 || cursor.remaining != -1 { return false; }
+        start.append(cursor.prefix);
+    } else {
+        let n = cursor.next_key.len;
+        if cursor.revision < 1 || cursor.remaining <= 0 || n <= cursor.prefix.len || cursor.next_key[n - 1] != 0 || cursor.next_key[..cursor.prefix.len] != cursor.prefix[..] { return false; }
+        start.append(cursor.next_key);
+    }
+    return true;
+}
+fn accept_list(cursor: ListCursor&, limit: i64, reply: const u8[:], rows: Entry[>..]&) -> i64 {
+    var start = str(""); var end = str("");
+    if !list_bounds(cursor, limit, start, end) { return 1; }
+    var meta = PageMeta { .. }; var page: Entry[>..] = []; var header = cursor.revision;
+    let rc = decode_page(start, end, reply, page, header, meta, limit);
+    if rc != 0 { return rc; }
+    if meta.id.cluster != cursor.cluster { return 2; }
+    if cursor.remaining >= 0 && cursor.remaining != meta.total { return 5; }
+    let snap = if cursor.revision == 0 { header } else { cursor.revision };
+    for row in page { if row.modified > snap || row.key_end - row.key > 4096 { return 5; } }
+    var next = str("");
+    if meta.more {
+        let last = page[page.len - 1];
+        next.append(reply[last.key..last.key_end]); next.push(0);
+    }
+    cursor.next_key = next; cursor.done = !meta.more; cursor.remaining = meta.total - page.len; cursor.revision = snap;
+    rows.clear(); rows.append(page); return 0;
+}
+fn secure_list(fd: i64, auth: const Credentials&, limit: i64, ms: i64, cursor: ListCursor&, rows: Entry[>..]&, raw: u8[>..]&) -> i64 {
+    var start = str(""); var end = str("");
+    if !list_bounds(cursor, limit, start, end) { return 1; }
+    var input = str(""); blob(input, 10, start); blob(input, 18, end);
+    input.push(24); codec_protobuf::put(input, limit as u64);
+    if cursor.revision > 0 { input.push(32); codec_protobuf::put(input, cursor.revision as u64); }
+    var reply = str("");
+    let rc = secure_rpc(fd, auth, "/etcdserverpb.KV/Range", input, ms, reply);
+    if rc != 0 { return rc; }
+    let accepted = accept_list(cursor, limit, reply, rows);
+    if accepted != 0 { return accepted; }
+    raw.clear(); raw.append(reply); return 0;
 }

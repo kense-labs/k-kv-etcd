@@ -10,6 +10,7 @@ fn main() {
     assert(kv_etcd::secure_put(-1, auth, "key", "v", 500, before) == 1 && before.revision == 2);
     assert(kv_etcd::accept_write("\x0a\x08\x08\x09\x10\x07\x18\x03\x20\x02", before) == 0 && before.revision == 3 && before.member == 7);
     secure_stream_checks();
+    prefix_checks();
     snapshot_checks();
     lease_checks();
     stream_checks();
@@ -214,4 +215,24 @@ fn secure_stream_checks() {
     assert(kv_etcd::secure_next(stream, 500, cursor, data) == 0 && cursor.revision == 4 && !cursor.exists && data.len == 0);
     stream.pending.append("\0\0\0\0\x10"); stream.pending.append(head); stream.pending.append("\x20\x01\x28\x04");
     assert(kv_etcd::secure_next(stream, 500, cursor, data) == 3 && stream.w.compacted == 4 && stream.w.fd == 0 && cursor.revision == 4);
+}
+
+fn prefix_checks() {
+    var cursor = kv_etcd::ListCursor { 9, "p", .. }; var rows: kv_etcd::Entry[>..] = [];
+    let first = "\x0a\x08\x08\x09\x10\x07\x18\x03\x20\x02\x12\x06\x0a\x02pa\x18\x02\x18\x01\x20\x02";
+    let last = "\x0a\x08\x08\x09\x10\x07\x18\x05\x20\x02\x12\x06\x0a\x02pb\x18\x03\x20\x01";
+    assert(kv_etcd::accept_list(cursor, 1, first, rows) == 0 && cursor.revision == 3 && cursor.next_key[..] == "pa\0");
+    assert(kv_etcd::accept_list(cursor, 1, first, rows) != 0 && cursor.remaining == 1 && rows[0].modified == 2);
+    assert(kv_etcd::accept_list(cursor, 1, last, rows) == 0 && cursor.done && cursor.revision == 3);
+    var s = kv_etcd::SecureStream { .. }; s.w = kv_etcd::Watch { fd: 1, key: "p", created: true, .. };
+    s.cluster = 9; s.floor = 4; s.prefix = true;
+    let head = "\x0a\x08\x08\x09\x10\x07\x18\x05\x20\x02\x10\x01";
+    s.pending.append("\0\0\0\0\x18"); s.pending.append(head); s.pending.append("\x38\x01\x5a\x08\x12\x06\x0a\x02pa\x18\x04");
+    s.pending.append("\0\0\0\0\x16"); s.pending.append(head); s.pending.append("\x5a\x08\x12\x06\x0a\x02pb\x18\x04");
+    var batch = kv_etcd::PrefixBatch { .. }; var rev = cursor.revision;
+    assert(kv_etcd::secure_prefix_next(s, 1000, rev, batch) == 0 && batch.rows.len == 2 && batch.fragments == 2 && rev == 4);
+    assert(batch.raw[batch.rows[1].key..batch.rows[1].stop] == "pb");
+    s.pending.append("\0\0\0\0\x18"); s.pending.append(head); s.pending.append("\x38\x01\x5a\x08\x12\x06\x0a\x02pa\x18\x05");
+    s.pending.append("\x01\0\0\0\0");
+    assert(kv_etcd::secure_prefix_next(s, 1000, rev, batch) == 8 && s.w.fd == 0 && rev == 4 && batch.rows.len == 2 && batch.rows[0].revision == 4);
 }

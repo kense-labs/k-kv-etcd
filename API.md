@@ -84,3 +84,12 @@ next_renewal(nodes, ms, keeper, items) 等待最早的续租时刻并确认一�
 - secure_keep_open(fd, auth, cluster, ms, stream) 建立长连接。secure_pulse(stream, id, ms, reply) 在同一双向流上依次续租。TTL 为零表示租约已失效。调用方负责续租时机。
 
 同一流仅供单个调用者依次使用。结束或失败后调用 reset_stream(stream) 并关闭原始 fd。重置不会关闭外部句柄。网络失败时写入可能已执行，集群 ID 在响应阶段核对。未提供跨资源原子更新或生产级 TLS 保证。
+
+## 双向 TLS 前缀列表与批量事件
+
+- secure_list(fd, auth, limit, ms, cursor, rows, raw) 以 ListCursor { cluster, prefix, .. } 开始。前缀为 1–4096 字节，limit 为 1–256。每页使用新连接，首个成功响应固定快照修订。后续从上一页末键追加零字节的位置开始。直到 cursor.done 为真，每次成功替换 rows 和 raw，条目的键值偏移引用对应 raw。单页回复上限 65530 字节，较大值需减小 limit。快照压实后丢弃本次列表，重新列举。
+- secure_prefix(fd, auth, prefix, from, cluster, ms, stream) 在独占连接上创建前缀 Watch，from 为正数。完整列举后可从 cursor.revision 加一开始。secure_prefix_next(stream, ms, revision, batch) 接受调用方保存的最后修订。创建确认和空进度回复不推进修订。成功时一次交付整批，revision 取末条事件修订，允许同一修订的多个键。调用方处理完整批次后再持久化游标。
+- PrefixBatch.rows 中的 Change 用 raw[key..stop] 表示键，raw[start..end] 表示值，present 区分删除和空值。raw 是拼接的 protobuf 消息，fragments 记录消息数。只接受同一集群、成员、任期、头修订的分片，整批最多 4 MiB、1024 片及 16384 条事件。失败不发布半批结果，关闭原 fd，必要时使用新连接重建列表和订阅。
+- secure_pair(fd, auth, key, expected, value, other, second, ms, prior) 以前一个键的修改修订为条件，原子写两个不同键。成功时两个写入回执必须与事务修订一致。条件不满足返回 7。失败保持 prior，网络异常需查询写入结果。
+
+单键 secure_watch 的逐条交付语义保持不变。前缀接口只实现单个订阅，不自动重连，不提供本地缓存与游标共同落盘的原子性。

@@ -60,6 +60,7 @@ fn main() {
     renewal_cases();
     secure_cases();
     stream_cases();
+    prefix_cases();
 }
 // Short, independent protobuf fixtures. Range failure distinguishes a missing
 // key from an existing key whose last write was at revision one.
@@ -404,4 +405,80 @@ fn stream_cases() {
         let post = if mask == 0 { lease.ttl == ttl && lease.exists == (ttl > 0) && lease.source.member == 7 } else { lease.ttl == 7 && lease.exists && lease.source.member == 0 };
         law(index, mask == 0, ok, lease.id == 6 && lease.source.cluster == 9 && rows.len == 0 && post); index += 1;
     } }
+}
+fn add_reply(packet: u8[>..]&, msg: const u8[:]) {
+    packet.append("\0\0\0\0"); packet.push(msg.len as u8); packet.append(msg);
+}
+fn prefix_cases() {
+    var index = 6195;
+    for a in 6 { for b in 6 { for fault in 14 {
+        let header = "\x0a\x08\x08\x09\x10\x07\x18\x04\x20\x02\x10\x01";
+        var first = str(header); var last = str(header);
+        first.append("\x38\x01\x5a\x0b\x12\x09\x0a\x02pa\x18"); first.push(a as u8); first.append("\x2a\x01x");
+        last.append("\x5a\x0b\x12\x09\x0a\x02pb\x18"); last.push(b as u8); last.append("\x2a\x01y");
+        if fault == 1 { last[3] = 8; }
+        if fault == 2 { last[5] = 6; }
+        if fault == 3 { last[7] = 5; }
+        if fault == 4 { last[9] = 3; }
+        if fault == 5 { last[11] = 2; }
+        if fault == 6 { last[18] = 113; }
+        if fault == 7 { last.pop(); }
+        if fault == 8 { last.append("\x20\x01\x28\x04"); }
+        if fault == 9 { last.append("\x18\x01"); }
+        if fault == 10 { last.append("\x38\x02"); }
+        if fault == 11 { last.clear(); last.append(header); }
+        if fault == 12 { first[20] = 111; }
+        if fault == 13 { last.append("\x10\x01"); }
+        var stream = kv_etcd::SecureStream { .. };
+        stream.w = kv_etcd::Watch { fd: 1, key: "p", created: true, .. };
+        stream.prefix = true; stream.cluster = 9; stream.floor = 2;
+        add_reply(stream.pending, first); add_reply(stream.pending, last);
+        var batch = kv_etcd::PrefixBatch { .. }; batch.raw.append("prior"); batch.fragments = 7;
+        var rev = 1;
+        let ok = kv_etcd::secure_prefix_next(stream, 1000, rev, batch) == 0;
+        let expected = fault == 0 && 2 <= a && a <= b && b <= 4;
+        var post = rev == 1 && batch.raw[..] == "prior" && batch.rows.len == 0 && batch.fragments == 7 && stream.w.fd == 0;
+        if ok && batch.rows.len == 2 {
+            let x = batch.rows[0]; let y = batch.rows[1];
+            post = batch.fragments == 2 && rev == b && x.revision == a && y.revision == b && batch.source.cluster == 9 && batch.raw[x.key..x.stop] == "pa" && batch.raw[y.key..y.stop] == "pb" && batch.raw[x.start..x.end] == "x" && batch.raw[y.start..y.end] == "y";
+        }
+        law(index, expected, ok, post); index += 1;
+    } } }
+    for header in 6 { for modified in 6 { for fault in 8 {
+        var page = str("\x0a\x08\x08\x09\x10\x07\x18\0\x20\x02\x12\x06\x0a\x02pb\x18\0\x20\x01");
+        page[7] = header as u8; page[17] = modified as u8;
+        if fault == 1 { page[3] = 8; }
+        if fault == 2 { page[14] = 113; }
+        if fault == 3 { page[15] = 97; }
+        if fault == 4 { page[19] = 2; }
+        if fault == 5 { page.append("\x18\x01"); }
+        if fault == 6 { page.pop(); }
+        if fault == 7 { page[5] = 0; }
+        var cursor = kv_etcd::ListCursor { 9, "p", 3, 1, "pa\0", false };
+        var rows: kv_etcd::Entry[>..] = []; rows.push(kv_etcd::Entry { modified: 42, .. });
+        let ok = kv_etcd::accept_list(cursor, 1, page, rows) == 0;
+        let expected = header >= 3 && modified >= 1 && modified <= 3 && fault == 0;
+        let state = if expected { cursor.done && cursor.remaining == 0 && cursor.next_key.len == 0 && rows[0].modified == modified } else { !cursor.done && cursor.remaining == 1 && cursor.next_key[..] == "pa\0" && rows[0].modified == 42 };
+        law(index, expected, ok, state && rows.len == 1 && cursor.revision == 3); index += 1;
+    } } }
+    for rev in 5 { for mask in 32 {
+        var raw = str("\x0a\x08\x08\x09\x10\x07\x18\0\x20\x02\x10\x01\x1a\x06\x12\x04\x0a\x02\x18\0\x1a\x06\x12\x04\x0a\x02\x18\0");
+        raw[7] = rev as u8; raw[19] = rev as u8; raw[27] = rev as u8;
+        if (mask & 1) != 0 { raw[3] = 8; }
+        if (mask & 2) != 0 { raw[27] = 1; }
+        if (mask & 4) != 0 { raw[22] = 26; }
+        if (mask & 8) != 0 { raw[9] = 1; }
+        if (mask & 16) != 0 { raw.pop(); }
+        var prior = kv_etcd::Identity { 9, 3, 2, 2 };
+        let ok = kv_etcd::accept_pair(raw, 1, prior) == 0;
+        let expected = mask == 0 && rev > 2;
+        let post = if expected { prior.revision == rev && prior.member == 7 } else { prior.revision == 2 && prior.member == 3 };
+        law(index, expected, ok, post && prior.cluster == 9 && prior.term == 2); index += 1;
+    } }
+    let starts = ["", "a", "a\xff", "a\xff\xff", "\xff", "\xff\xff", "\0", "p/"];
+    let ends = ["old", "b", "b", "b", "\0", "\0", "\x01", "p0"];
+    for i in starts.len {
+        var end = str("old"); let ok = kv_etcd::prefix_end(starts[i], end);
+        law(index, i != 0, ok, end[..] == ends[i]); index += 1;
+    }
 }
