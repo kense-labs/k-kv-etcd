@@ -277,3 +277,61 @@ fn refresh(fd: i64, key: const u8[:], ms: i64, cursor: Cursor&, value: u8[>..]&)
     value.clear(); if rows.len == 1 { value.append(raw[rows[0].value..rows[0].value_end]); }
     cursor = Cursor { revision, rows.len == 1 }; return 0;
 }
+
+// Kine and etcd share the single-key MOD comparison with a Range failure branch.
+fn encode_compare(key: const u8[:], expected: i64, value: const u8[:], remove: bool, dst: u8[>..]&) -> i64 {
+    if key.len == 0 || key.len > 4096 || expected < 0 || value.len > 16370 || (remove && (expected == 0 || value.len != 0)) { return 1; }
+    var compare = str("\x10\x02"); blob(compare, 26, key); compare.push(48); codec_protobuf::put(compare, expected as u64);
+    var msg = str(""); blob(msg, 10, compare);
+    var request = str(""); blob(request, 10, key);
+    if remove {
+        var deletion = str(""); blob(deletion, 26, request); blob(msg, 18, deletion);
+    } else { write_op(msg, key, value); }
+    var failure = str(""); blob(failure, 10, request); blob(msg, 26, failure);
+    if msg.len > 16379 { return 1; }
+    dst.clear(); dst.append(msg); return 0;
+}
+fn decode_compare(key: const u8[:], expected: i64, remove: bool, reply: const u8[:], revision: i64&) -> i64 {
+    if key.len == 0 || key.len > 4096 || expected < 0 || (remove && expected == 0) || revision < 0 || reply.len > 65530 { return 1; }
+    var fs: codec_protobuf::Field[>..] = []; if !fields(reply, fs) { return 1; }
+    var rv = 0; var success = false; var kind = 0; var start = 0; var end = 0;
+    for f in fs {
+        if f.number == 1 {
+            if f.wire != 2 { return 1; }
+            rv = header_revision(reply[f.payload..f.stop]);
+        } else if f.number == 2 {
+            if f.wire != 0 || f.bits > 1 { return 1; }
+            success = f.bits == 1;
+        } else if f.number == 3 {
+            var op: codec_protobuf::Field[>..] = [];
+            if f.wire != 2 || !fields(reply[f.payload..f.stop], op) || op.len != 1 || op[0].wire != 2 { return 1; }
+            kind = op[0].number; start = f.payload + op[0].payload; end = f.payload + op[0].stop;
+        }
+    }
+    if rv <= 0 || kind == 0 { return 1; }
+    if rv < revision { return 5; }
+    let body = reply[start..end];
+    if !success {
+        if kind != 1 { return 1; }
+        var rows: Entry[>..] = []; var observed = 0;
+        if decode_range(key, "", body, rows, observed) != 0 || observed != rv || rows.len > 1 { return 1; }
+        if (if rows.len == 0 { 0 } else { rows[0].modified }) == expected { return 1; }
+        return 7;
+    }
+    if kind != (if remove { 3 } else { 2 }) || rv <= expected { return 1; }
+    var result: codec_protobuf::Field[>..] = []; if !fields(body, result) { return 1; }
+    var inner = 0; var deleted = false;
+    for part in result {
+        if part.number == 1 && part.wire == 2 { inner = header_revision(body[part.payload..part.stop]); }
+        else if remove && part.number == 2 && part.wire == 0 && part.bits == 1 { deleted = true; }
+        else { return 1; }
+    }
+    if inner != rv || deleted != remove { return 1; }
+    revision = rv; return 0;
+}
+fn compare_key(fd: i64, key: const u8[:], expected: i64, value: const u8[:], remove: bool, ms: i64, revision: i64&) -> i64 {
+    if revision < 0 { return 1; }
+    var request = str(""); let rc = encode_compare(key, expected, value, remove, request); if rc != 0 { return rc; }
+    var reply = str(""); let status = rpc(fd, "Txn", request, ms, reply); if status != 0 { return status; }
+    return decode_compare(key, expected, remove, reply, revision);
+}

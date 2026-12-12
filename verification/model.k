@@ -51,4 +51,36 @@ fn main() {
         let post = c.exists && c.revision == (if changed { 2 } else { prior }) && b[..] == (if changed { "v" } else { "old" }) && w.created == (active == 1 || want) && w.compacted == (if mode == 4 { 5 } else { 0 });
         law(n, want, rc == 0, post); n += 1;
     } } }
+    for i in 864 { txn(i); }
+}
+// Short, independent protobuf fixtures. Range failure distinguishes a missing
+// key from an existing key whose last write was at revision one.
+fn txn(i: i64) {
+    let remove = i % 2 == 1; let expected = i / 2 % 3; let prior = i / 6 % 3;
+    let rv = i / 18 % 4; let mode = i / 72;
+    var outer = str("\x0a\x02\x18"); outer.push(rv as u8);
+    let conflict = mode >= 7 && mode <= 9;
+    var body = str("\x0a\x02\x18"); body.push((if mode == 2 { rv + 1 } else { rv }) as u8);
+    if conflict {
+        if mode != 8 { body.append("\x12\x05\x0a\x01"); body.push((if mode == 9 { 120 } else { 107 }) as u8); body.append("\x18\x01\x20\x01"); }
+    } else {
+        outer.append("\x10\x01");
+        if mode == 5 { outer[5] = 2; }
+        if mode == 6 { outer.append("\x10\x01"); }
+        if remove { body.append("\x10\x01"); }
+        if mode == 4 {
+            if remove { body[5] = 2; } else { body.append("\x10\x01"); }
+        }
+        if mode == 3 { body.clear(); }
+    }
+    let kind = if conflict { 10 } else if mode == 10 { 34 } else if remove != (mode == 1) { 26 } else { 18 };
+    outer.push(26); outer.push((body.len + 2) as u8); outer.push(kind as u8); outer.push(body.len as u8); outer.append(body);
+    if mode == 11 { outer.pop(); }
+    var revision = prior;
+    let code = kv_etcd::decode_compare("k", expected, remove, outer, revision);
+    let acceptable = (!remove || expected > 0) && rv > 0 && rv >= prior;
+    let success = acceptable && mode == 0 && rv > expected;
+    let lost = acceptable && ((mode == 7 && expected != 1) || (mode == 8 && expected != 0));
+    let post = revision == (if success { rv } else { prior }) && (code == 7) == lost && (code == 0 || code == 1 || code == 5 || code == 7);
+    law(594 + i, success, code == 0, post);
 }

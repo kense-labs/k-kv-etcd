@@ -2,6 +2,7 @@ import std;
 import net;
 import kv_etcd from "..";
 fn main() {
+    conditional();
     let put = "\x5a\x0a\x12\x08\x0a\x01k\x18\x01\x2a\x01v";
     let empty = "\x5a\x07\x12\x05\x0a\x01k\x18\x02";
     let del = "\x5a\x09\x08\x01\x12\x05\x0a\x01k\x18\x03";
@@ -42,4 +43,24 @@ fn range_checks() {
     assert(kv_etcd::decode_range("a", "b", raw, rows, revision) == 2 && rows.len == 2 && revision == 7);
     assert(kv_etcd::decode_range("a", "c", str(raw, "\x20\x02"), rows, revision) == 1 && rows.len == 2 && revision == 7);
     assert(kv_etcd::decode_range("a", "", "\x0a\x02\x18\x08", rows, revision) == 0 && rows.len == 0 && revision == 8);
+}
+fn conditional() {
+    var msg = str("unchanged");
+    assert(kv_etcd::encode_compare("k", 0, "", true, msg) == 1);
+    assert(kv_etcd::encode_compare("k", -1, "v", false, msg) == 1);
+    assert(kv_etcd::encode_compare("", 0, "v", false, msg) == 1);
+    assert(kv_etcd::encode_compare("k", 1, "v", true, msg) == 1 && msg[..] == "unchanged");
+    assert(kv_etcd::encode_compare("k", 0, "v", false, msg) == 0);
+    assert(msg[..] == "\x0a\x07\x10\x02\x1a\x01k\x30\0\x12\x08\x12\x06\x0a\x01k\x12\x01v\x1a\x05\x0a\x03\x0a\x01k");
+    assert(kv_etcd::encode_compare("k", 128, "", true, msg) == 0);
+    assert(msg[..] == "\x0a\x08\x10\x02\x1a\x01k\x30\x80\x01\x12\x05\x1a\x03\x0a\x01k\x1a\x05\x0a\x03\x0a\x01k");
+    let del = "\x0a\x02\x18\x09\x10\x01\x1a\x08\x1a\x06\x0a\x02\x18\x09\x10\x01";
+    var rv = 6;
+    for i in del.len { assert(kv_etcd::decode_compare("k", 5, true, del[..i], rv) != 0 && rv == 6); }
+    assert(kv_etcd::decode_compare("k", 5, true, del, rv) == 0 && rv == 9);
+    var duplicate = str(del); duplicate.append(del[6..]);
+    assert(kv_etcd::decode_compare("k", 5, true, duplicate, rv) == 1 && rv == 9);
+    var large = str(""); for j in 16370 { large.push(1); }
+    assert(kv_etcd::encode_compare("k", 0, large, false, msg) == 1);
+    assert(kv_etcd::encode_compare("k", 0, "", false, msg) == 0);
 }
