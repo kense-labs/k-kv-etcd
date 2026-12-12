@@ -45,3 +45,11 @@ snapshot_stream(fd, ms, limit, out, receipt) 在调用者提供的独立、可�
 limit 为 4096 至 67108864 字节的数据上限，不含摘要。ms 为 1–60000 毫秒的网络期限。限 4096 字节页、每块至多 32768 字节、最多 16384 个数据块和 65536 个 HTTP/2 帧。整份快照在内存中暂存。仅接受未压缩的 gRPC 消息。检查剩余长度递减、版本一致、独立的 SHA-256 消息和 grpc-status 为零的结束头。错误 10 表示快照不完整或字段矛盾，11 表示摘要不符，12 表示文件发布失败。
 
 Snapshot.bytes 不含摘要，chunks 不含摘要消息，version 来自服务端上报的存储版本。snapshot_chunk 只更新暂存区，sealed 仅表示摘要已核对，必须继续检查 gRPC 结束状态。摘要来自同一连接，只能检查完整性。调用者须另行保证来源可信。没有验证 bbolt 全部页结构或直接生成 etcd 成员目录。
+
+## etcd Lease 服务
+
+每次调用传入新的可信明文 HTTP/2 连接 fd，网络期限 ms 为 1–60000 毫秒，调用后由调用方关闭。lease_grant(fd, id, ttl, ms, state) 请求 1–9000000000 秒，id 为 0 时由服务端分配，否则为正 i64。put_leased(fd, key, value, id, ms, revision) 写入并绑定，返回修改后的修订号。lease_keep_alive(fd, id, ms, state) 每次仅在双向流中发送一条请求并半关闭，需调用方负责调度。lease_revoke(fd, id, ms, state) 撤销租约。
+
+lease_ttl(fd, id, ms, state, rows, raw) 返回剩余秒数、授予时长和所绑定键。LeaseKey 的 [start, stop) 为 raw 中的键区间，顺序由服务端决定。至多 256 个互异的非空键，每个至多 4096 字节，响应上限 65530 字节。查询得到 ttl 为 0 仍可表示存在，-1 表示不存在。续租响应的 0 表示不存在。Lease.exists 只表示本次服务端报告的状态。
+
+state.source.cluster 非零时要求响应来自该集群。这项检查发生在发送之后，不能阻止对错误端点的写入。返回 0 代表收到合法响应，1 表示非法输入或报文，2 表示响应集群不符，6 表示 RPC 失败。失败保留原输出，写操作可能已生效，重试前须查询。无 TLS、自动续租或跨 RPC 原子性保证。

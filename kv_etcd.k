@@ -676,3 +676,96 @@ fn save_snapshot(fd: i64, ms: i64, limit: i64, path: const u8[:], receipt: Snaps
     receipt = tmp;
     return 0;
 }
+
+// The TTL query may report zero during its final second. Absence is -1.
+// A one-request KeepAlive stream instead reports absence with TTL zero.
+struct Lease { source: Identity = Identity { .. }, id: i64 = 0, ttl: i64 = 0, granted: i64 = 0, exists: bool = false }
+struct LeaseKey { start: i64, stop: i64 }
+fn lease_request(method: const u8[:], id: i64, ttl: i64, keys: bool, out: u8[>..]&) -> bool {
+    if id < 0 { return false; }
+    var buf = str("\x08");
+    if method == "LeaseGrant" {
+        if ttl < 1 || ttl > 9000000000 || keys { return false; }
+        codec_protobuf::put(buf, ttl as u64);
+        if id != 0 { buf.push(16); codec_protobuf::put(buf, id as u64); }
+    } else {
+        if id == 0 || ttl != 0 || (method != "LeaseTimeToLive" && method != "LeaseKeepAlive" && method != "LeaseRevoke") { return false; }
+        codec_protobuf::put(buf, id as u64);
+        if keys { if method != "LeaseTimeToLive" { return false; } buf.append("\x10\x01"); }
+    }
+    out.clear(); out.append(buf); return true;
+}
+fn decode_lease(method: const u8[:], id: i64, keys: bool, raw: const u8[:], state: Lease&, rows: LeaseKey[>..]&) -> i64 {
+    let grant = method == "LeaseGrant"; let query = method == "LeaseTimeToLive"; let revoke = method == "LeaseRevoke";
+    if (!grant && !query && !revoke && method != "LeaseKeepAlive") || (keys && !query) || id < 0 || (!grant && id == 0) || raw.len > 65530 { return 1; }
+    var parts: codec_protobuf::Field[>..] = []; var pos = 0;
+    if codec_protobuf::parse_message(raw, 0, parts, pos) != 0 { return 1; }
+    var seen = 0; var next = Lease { .. }; var pending: LeaseKey[>..] = [];
+    for f in parts {
+        if f.number > 5 || f.depth != 0 { return 1; }
+        let mask = 1 << f.number;
+        if f.number != 5 && (seen & mask) != 0 { return 1; } seen |= mask;
+        if f.number == 1 {
+            if f.wire != 2 || !parse_identity(raw[f.payload..f.stop], next.source) { return 1; }
+        } else if revoke { return 1; }
+        else if f.number == 5 {
+            if !keys || f.wire != 2 || f.stop <= f.payload || f.stop - f.payload > 4096 || pending.len >= 256 { return 1; }
+            for r in pending { if raw[r.start..r.stop] == raw[f.payload..f.stop] { return 1; } }
+            pending.push(LeaseKey { f.payload, f.stop });
+        } else if f.number == 4 && grant {
+            if f.wire != 2 || f.payload != f.stop { return 1; }
+        } else {
+            if f.wire != 0 { return 1; }
+            if f.number == 2 {
+                if f.bits == 0 || f.bits > 9223372036854775807 { return 1; }
+                next.id = f.bits as i64;
+            } else if f.number == 3 {
+                if query && f.bits == 0xffffffffffffffff { next.ttl = -1; }
+                else if f.bits <= 9223372036854775807 { next.ttl = f.bits as i64; }
+                else { return 1; }
+            } else if f.number == 4 && query && f.bits <= 9000000000 { next.granted = f.bits as i64; }
+            else { return 1; }
+        }
+    }
+    if next.source.cluster == 0 { return 1; }
+    if revoke { next.id = id; }
+    if next.id == 0 || (id != 0 && next.id != id) { return 1; }
+    if query {
+        next.exists = next.ttl >= 0;
+        if next.exists && next.granted < 1 { return 1; }
+        if !next.exists && (next.granted != 0 || pending.len != 0) { return 1; }
+    } else if !revoke {
+        if (grant && next.ttl == 0) || next.ttl > 9000000000 { return 1; }
+        next.exists = next.ttl > 0; next.granted = next.ttl;
+    }
+    if state.source.cluster != 0 && state.source.cluster != next.source.cluster { return 2; }
+    rows.clear(); rows.append(pending); state = next; return 0;
+}
+fn lease_call(fd: i64, method: const u8[:], id: i64, ttl: i64, keys: bool, ms: i64, state: Lease&, rows: LeaseKey[>..]&, raw: u8[>..]&) -> i64 {
+    if fd <= 0 || ms < 1 || ms > 60000 { return 1; }
+    var msg = str(""); if !lease_request(method, id, ttl, keys, msg) { return 1; }
+    var reply = str(""); var status = -1;
+    if etcd_rpc::unary(fd, str("/etcdserverpb.Lease/", method), msg, 65530, ms, reply, status) != 0 || status != 0 { return 6; }
+    let rc = decode_lease(method, id, keys, reply, state, rows); if rc != 0 { return rc; }
+    raw.clear(); raw.append(reply); return 0;
+}
+fn lease_grant(fd: i64, id: i64, ttl: i64, ms: i64, state: Lease&) -> i64 {
+    var rows: LeaseKey[>..] = []; var raw = str("");
+    return lease_call(fd, "LeaseGrant", id, ttl, false, ms, state, rows, raw);
+}
+fn lease_ttl(fd: i64, id: i64, ms: i64, state: Lease&, rows: LeaseKey[>..]&, raw: u8[>..]&) -> i64 {
+    return lease_call(fd, "LeaseTimeToLive", id, 0, true, ms, state, rows, raw);
+}
+fn lease_keep_alive(fd: i64, id: i64, ms: i64, state: Lease&) -> i64 {
+    var rows: LeaseKey[>..] = []; var raw = str("");
+    return lease_call(fd, "LeaseKeepAlive", id, 0, false, ms, state, rows, raw);
+}
+fn lease_revoke(fd: i64, id: i64, ms: i64, state: Lease&) -> i64 {
+    var rows: LeaseKey[>..] = []; var raw = str("");
+    return lease_call(fd, "LeaseRevoke", id, 0, false, ms, state, rows, raw);
+}
+fn put_leased(fd: i64, key: const u8[:], value: const u8[:], id: i64, ms: i64, revision: i64&) -> i64 {
+    if key.len == 0 || key.len > 4096 || value.len > 16370 || id < 1 { return 1; }
+    var msg = str(""); blob(msg, 10, key); blob(msg, 18, value); msg.push(24); codec_protobuf::put(msg, id as u64);
+    return mutation(fd, "Put", msg, ms, revision);
+}

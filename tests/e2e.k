@@ -3,6 +3,7 @@ import net;
 import kv_etcd from "..";
 fn main() {
     snapshot_checks();
+    lease_checks();
     member_checks();
     cluster_reads();
     conditional();
@@ -141,5 +142,25 @@ fn snapshot_checks() {
         let code = kv_etcd::snapshot_stream(fd, 1000, 4096, out, receipt);
         if i == 0 { assert(code == 0 && out.len == 4128 && out[..4096] == page[..] && out[4096..] == digest && receipt.sealed && receipt.bytes == 4096 && receipt.hash[..] == digest); }
         else { assert(code != 0 && out.len == 0 && receipt.bytes == 77 && !receipt.sealed); }
+    }
+}
+fn lease_checks() {
+    let headers = "\0\0\0\x04\0\0\0\0\0\0\0\x0e\x01\x04\0\0\0\x01\x88\x5f\x8b\x1d\x75\xd0\x62\x0d\x26\x3d\x4c\x4d\x65\x64";
+    let listener = net::listen_tcp("127.0.0.1", 0); assert(listener > 0); defer net::close(listener);
+    for i in 6 {
+        let fd = net::connect_tcp("127.0.0.1", net::local_port(listener), 1000); assert(fd > 0); defer net::close(fd);
+        let peer = net::accept(listener, 1000); assert(peer > 0); defer net::close(peer);
+        var msg = str("\0\0\0\0\x19\x0a\x08\x08\x01\x10\x02\x18\x03\x20\x04\x10\x09\x18\x01\x20\x05\x2a\x04k\0ey\x2a\x01z");
+        if i == 1 { msg[16] = 8; }
+        if i == 2 { msg[8] = 2; }
+        if i == 3 { msg.pop(); }
+        var wire = str(headers, data_frame(msg[..3]), data_frame(msg[3..]));
+        if i != 4 { wire.append("\0\0\x0f\x01\x05\0\0\0\x01\0\x0bgrpc-status\x01"); wire.push(if i == 5 { '7' } else { '0' }); }
+        assert(net::write_all(peer, wire) && net::shutdown_write(peer));
+        var state = kv_etcd::Lease { source: kv_etcd::Identity { cluster: 1, .. }, id: 99, .. };
+        var keys: kv_etcd::LeaseKey[>..] = []; var raw = str("old");
+        let rc = kv_etcd::lease_ttl(fd, 9, 1000, state, keys, raw);
+        if i == 0 { assert(rc == 0 && state.id == 9 && state.ttl == 1 && keys.len == 2 && raw[keys[0].start..keys[0].stop] == "k\0ey"); }
+        else { assert(rc != 0 && state.id == 99 && keys.len == 0 && raw[..] == "old"); }
     }
 }

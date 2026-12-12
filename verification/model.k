@@ -56,6 +56,7 @@ fn main() {
     for i in 144 { member(i); }
     for i in 480 { membership(i); }
     snapshot_cases();
+    lease_cases();
 }
 // Short, independent protobuf fixtures. Range failure distinguishes a missing
 // key from an existing key whose last write was at revision one.
@@ -207,5 +208,58 @@ fn snapshot_cases() {
         let expected = i == 256;
         let post = rc == (if expected { 0 } else { 11 }) && stage[..] == zeros[..] && state.bytes == 4096 && state.chunks == 1 && state.sealed == expected && state.hash[..] == (if expected { digest } else { zeros[..32] });
         law(index, expected, rc == 0, post); index += 1;
+    }
+}
+fn lease_cases() {
+    var index = 3187;
+    for method in ["LeaseGrant", "LeaseKeepAlive", "LeaseTimeToLive", "LeaseRevoke"] {
+        for bits in 128 {
+            let query = method == "LeaseTimeToLive"; let revoke = method == "LeaseRevoke";
+            var raw = str("\x0a\x08\x08\x01\x10\x02\x18\x03\x20\x04");
+            if (bits & 1) != 0 { raw[3] = 2; }
+            if (bits & 2) != 0 { raw.append("\x10\x09\x10\x09"); }
+            if (bits & 4) != 0 { raw.append("\x2a\x01k"); }
+            if !revoke {
+                raw.push(16); raw.push(if (bits & 8) == 0 { 9 } else { 8 });
+                if (bits & 16) == 0 { raw.append("\x18\x04"); }
+            }
+            if query { raw.append("\x20\x05\x2a\x01k"); }
+            if (bits & 32) != 0 { raw.push(26); }
+            if (bits & 64) != 0 { raw.append("\x20\x02\x20\x03"); }
+            var state = kv_etcd::Lease { source: kv_etcd::Identity { cluster: 1, .. }, id: 77, ttl: 33, .. };
+            var keys: kv_etcd::LeaseKey[>..] = []; keys.push(kv_etcd::LeaseKey { 8, 10 });
+            let rc = kv_etcd::decode_lease(method, 9, query, raw, state, keys);
+            let want = (bits & 103) == 0 && (revoke || (bits & 8) == 0) && (method != "LeaseGrant" || (bits & 16) == 0);
+            var post = state.id == 77 && state.ttl == 33 && keys.len == 1 && keys[0].start == 8;
+            if want {
+                let zero = revoke || (bits & 16) != 0;
+                post = state.id == 9 && state.source.member == 2 && state.source.revision == 3 && state.source.term == 4 && state.ttl == (if zero { 0 } else { 4 }) && state.exists == (query || !zero);
+                if query { post = post && state.granted == 5 && keys.len == 1 && raw[keys[0].start..keys[0].stop] == "k"; }
+                else { post = post && keys.len == 0; }
+            }
+            law(index, want, rc == 0, post); index += 1;
+        }
+    }
+    for bits in 32 {
+        var msg = str("\x0a\x08\x08\x01\x10\x02\x18\x03\x20\x04\x10\x09\x18\xff\xff\xff\xff\xff\xff\xff\xff\xff\x01");
+        if (bits & 1) != 0 { msg[13] = 254; }
+        if (bits & 2) != 0 { msg.append("\x20\x05"); }
+        if (bits & 4) != 0 { msg.append("\x2a\x01k"); }
+        if (bits & 8) != 0 { msg.pop(); }
+        if (bits & 16) != 0 { msg[11] = 0; }
+        var state = kv_etcd::Lease { ttl: 7, exists: true, .. }; var keys: kv_etcd::LeaseKey[>..] = [];
+        let rc = kv_etcd::decode_lease("LeaseTimeToLive", 9, true, msg, state, keys);
+        let post = if bits == 0 { !state.exists && state.ttl == -1 && state.id == 9 } else { state.exists && state.ttl == 7 && keys.len == 0 };
+        law(index, bits == 0, rc == 0, post); index += 1;
+    }
+    for op in ["LeaseGrant", "LeaseKeepAlive", "LeaseTimeToLive", "LeaseRevoke", "other"] {
+        for id in [-1, 0, 1, 127, 128, 9223372036854775807] { for ttl in [-1, 0, 1, 9000000000, 9000000001] { for flag in 2 {
+            var dst = str("old");
+            let grant = op == "LeaseGrant";
+            let want = if grant { id >= 0 && ttl >= 1 && ttl <= 9000000000 && flag == 0 } else { op != "other" && id > 0 && ttl == 0 && (flag == 0 || op == "LeaseTimeToLive") };
+            let ok = kv_etcd::lease_request(op, id, ttl, flag == 1, dst);
+            let post = if want { dst.len >= 2 && dst[0] == 8 } else { dst[..] == "old" };
+            law(index, want, ok, post); index += 1;
+        } } }
     }
 }
