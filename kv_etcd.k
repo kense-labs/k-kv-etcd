@@ -129,7 +129,7 @@ fn decode_range(key: const u8[:], end: const u8[:], raw: const u8[:], rows: Entr
 fn scan(fd: i64, key: const u8[:], end: const u8[:], ms: i64, rows: Entry[>..]&, raw: u8[>..]&, revision: i64&) -> i64 {
     if key.len == 0 || key.len > 4096 || end.len > 4096 || (end.len > 0 && !less(key, end)) { return 1; }
     var input = str(""); blob(input, 10, key); if end.len > 0 { blob(input, 18, end); }
-    input.append("\x18\x80\x02");
+    if end.len > 0 { input.append("\x18\x80\x02"); }
     var reply = str(""); let rc = rpc(fd, "Range", input, ms, reply); if rc != 0 { return rc; }
     let status = decode_range(key, end, reply, rows, revision); if status != 0 { return status; }
     raw.clear(); raw.append(reply); return 0;
