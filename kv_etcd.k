@@ -2,6 +2,8 @@ namespace kv_etcd;
 import std;
 import net;
 import os;
+import .internal.etcd_atomic;
+import .internal.etcd_uuid;
 import .internal.etcd_sha;
 import .internal.crypto_tls;
 import .internal.etcd_rpc;
@@ -9,6 +11,7 @@ import .internal.h2;
 import .internal.codec_protobuf;
 struct Cursor { revision: i64 = 0, exists: bool = false }
 fn etcd_diagnostic(code: i64) -> const u8[:] {
+    if code == 14 { return "invalid member name"; } if code == 15 { return "member name storage error"; } if code == 16 { return "member name writer busy"; } if code == 17 { return "UUID generation failed"; }
     if code == 13 { return "lease missing or renewal deadline passed"; }
     if code == 10 { return "incomplete or inconsistent snapshot"; } if code == 11 { return "snapshot checksum mismatch"; } if code == 12 { return "snapshot publication failed"; }
     if code == 0 { return "ok"; } if code == 1 { return "bad request or protobuf"; } if code == 2 { return "wrong watch, key or cluster"; } if code == 3 { return "canceled or compacted"; } if code == 4 { return "fragment requires reassembly"; } if code == 5 { return "stale revision"; } if code == 6 { return "RPC failed, reconcile before retry"; } if code == 7 { return "comparison failed"; } return "watch closed or malformed";
@@ -1348,4 +1351,71 @@ fn secure_list(fd: i64, auth: const Credentials&, limit: i64, ms: i64, cursor: L
     let accepted = accept_list(cursor, limit, reply, rows);
     if accepted != 0 { return accepted; }
     raw.clear(); raw.append(reply); return 0;
+}
+
+// The local etcd name survives changes to the server's requested node name.
+fn server_label(node: const u8[:]) -> bool {
+    if node.len == 0 || node.len > 246 || node[0] == 46 || node[node.len - 1] == 46 { return false; }
+    for label in split(node, 46) {
+        if label.len == 0 || label.len > 63 || label[0] == 45 || label[label.len - 1] == 45 { return false; }
+        for c in label { if !ascii::is_digit(c) && (c < 97 || c > 122) && c != 45 { return false; } }
+    }
+    return true;
+}
+fn stored_member(name: const u8[:]) -> bool {
+    if name.len < 10 || name.len > 255 || name[name.len - 9] != 45 || !server_label(name[..name.len - 9]) { return false; }
+    for c in name[name.len - 8..] { if !ascii::is_digit(c) && (c < 97 || c > 102) { return false; } }
+    return true;
+}
+fn choose_member(node: const u8[:], prior: const u8[:], exists: bool, force: bool, uuid: const u8[:], out: u8[>..]&) -> i64 {
+    var name = str("");
+    if exists && !force {
+        if !stored_member(prior) { return 14; }
+        name.append(prior);
+    } else {
+        if !server_label(node) { return 14; }
+        var bytes: u8[16] = [0; 16];
+        if !etcd_uuid::parse_uuid(uuid, bytes) || (bytes[6] >> 4) != 4 || (bytes[8] & 192) != 128 { return 17; }
+        var canonical = str("");
+        if !etcd_uuid::render(bytes, canonical) { return 17; }
+        format(name, node, "-", canonical[..8]);
+    }
+    out.clear(); out.append(name);
+    return 0;
+}
+fn private_directory(path: const u8[:]) -> bool {
+    let kind = stat_kind(path, false);
+    if kind != 0 { return kind == 2; }
+    return make_dir(path) && stat_kind(path, false) == 2 && chmod(path, 448);
+}
+fn local_member(root: const u8[:], node: const u8[:], disabled: bool, force: bool, out: u8[>..]&, wait_ms: i64 = 3000) -> i64 {
+    if disabled { return 0; }
+    if root.len == 0 || contains(root, 0) || root.len > 3800 || stat_kind(root, false) != 2 || wait_ms < 0 || wait_ms > 30000 { return 15; }
+    let guard_path = str(root, "/.etcd-name.lock");
+    let until = clock_ns() + wait_ms * 1000000;
+    let token = str("pid-", getpid());
+    while !symlink(token, guard_path) {
+        if stat_kind(guard_path, false) == 0 && clock_ns() >= until { return 15; }
+        if clock_ns() >= until { return 16; }
+        sleep_ms(2);
+    }
+    defer delete_file(guard_path);
+    let db = str(root, "/db"); let dir = str(db, "/etcd"); let file = str(dir, "/name");
+    if stat_kind(db, false) > 0 && stat_kind(db, false) != 2 { return 15; }
+    if stat_kind(dir, false) > 0 && stat_kind(dir, false) != 2 { return 15; }
+    let kind = stat_kind(file, false);
+    if kind != 0 && kind != 1 { return 15; }
+    var prior = str(""); var uuid = str(""); var next = str("");
+    if kind == 1 && !force {
+        if stat_size(file, false) > 255 || !read_file(file, prior) { return 15; }
+    } else {
+        if !server_label(node) { return 14; }
+        if !etcd_uuid::new_v4(uuid) { return 17; }
+    }
+    let rc = choose_member(node, prior, kind == 1, force, uuid, next);
+    if rc != 0 { return rc; }
+    if kind == 0 || force {
+        if !private_directory(db) || !private_directory(dir) || !etcd_atomic::replace_mode(file, next, 255, 384, false) { return 15; }
+    }
+    out.clear(); out.append(next); return 0;
 }

@@ -1,7 +1,9 @@
+import os;
 import std;
 import net;
 import kv_etcd from "..";
 fn main() {
+    local_member_checks();
     var packet = str("");
     assert(kv_etcd::secure_packet("localhost", 2379, "/etcdserverpb.KV/Put", "value", packet));
     assert(packet[48..50] == "\x83\x87" && packet[packet.len - 10..] == "\0\0\0\0\x05value");
@@ -235,4 +237,28 @@ fn prefix_checks() {
     s.pending.append("\0\0\0\0\x18"); s.pending.append(head); s.pending.append("\x38\x01\x5a\x08\x12\x06\x0a\x02pa\x18\x05");
     s.pending.append("\x01\0\0\0\0");
     assert(kv_etcd::secure_prefix_next(s, 1000, rev, batch) == 8 && s.w.fd == 0 && rev == 4 && batch.rows.len == 2 && batch.rows[0].revision == 4);
+}
+fn local_member_checks() {
+    var tmp = str(""); assert(temp_dir(tmp));
+    let dir = str(tmp, "/member-", clock_ns()); let db = str(dir, "/db");
+    let store = str(db, "/etcd"); let path = str(store, "/name");
+    let lock = str(dir, "/.etcd-name.lock");
+    var out = str("prior");
+    assert(kv_etcd::local_member(dir, "", true, true, out) == 0 && !is_dir(dir) && out[..] == "prior");
+    assert(make_dir(dir));
+    assert(kv_etcd::local_member(dir, "", false, false, out) == 14 && !is_dir(db));
+    assert(symlink("other", lock));
+    assert(kv_etcd::local_member(dir, "first", false, false, out, 0) == 16 && out[..] == "prior" && delete_file(lock));
+    assert(kv_etcd::local_member(dir, "node-1.lab", false, false, out) == 0 && starts_with(out, "node-1.lab-") && out.len == 19);
+    var saved = str(""); assert(read_file(path, saved) && saved[..] == out[..]);
+    assert(stat_mode(path, false) == 384 && stat_mode(store, false) == 448 && stat_mode(db, false) == 448);
+    assert(kv_etcd::local_member(dir, "node-2", false, false, out) == 0 && out[..] == saved[..]);
+    assert(kv_etcd::local_member(dir, "bad/name", false, true, out) == 14 && out[..] == saved[..]);
+    assert(write_file(path, "incomplete"));
+    assert(kv_etcd::local_member(dir, "node-2", false, false, out) == 14 && out[..] == saved[..]);
+    assert(chmod(path, 420) && kv_etcd::local_member(dir, "node-2", false, true, out) == 0 && starts_with(out, "node-2-"));
+    assert(stat_mode(path, false) == 384 && delete_file(path));
+    assert(symlink("other", path));
+    assert(kv_etcd::local_member(dir, "node-3", false, true, out) == 15 && starts_with(out, "node-2-"));
+    assert(delete_file(path) && delete_dir(store) && delete_dir(db) && delete_dir(dir));
 }

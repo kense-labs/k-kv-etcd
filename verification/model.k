@@ -481,4 +481,21 @@ fn prefix_cases() {
         var end = str("old"); let ok = kv_etcd::prefix_end(starts[i], end);
         law(index, i != 0, ok, end[..] == ends[i]); index += 1;
     }
+    member_name_model(index);
+}
+fn member_name_model(start: i64) {
+    let labels = ["node", "node-2.lab", "", "node/2", "-node", "node..lab", "bad.", "UPPER"];
+    let old = ["s-12345678", "node-2.lab-01234abc", "n-0123456g", ""];
+    let ids = ["ABCDEF12-1111-4444-8888-0123456789ab", "", "abcdef12-1111-1444-8888-0123456789ab", "abcdef12-1111-4444-7888-0123456789ab"];
+    var row = start;
+    for label in 8 { for saved in 4 { for source in 4 { for mask in 4 {
+        let reuse = mask == 1;
+        var name = str("untouched");
+        let rc = kv_etcd::choose_member(labels[label], old[saved], mask % 2 == 1, mask >= 2, ids[source], name);
+        let want = if reuse { saved < 2 } else { label < 2 && source == 0 };
+        let code = if want { 0 } else if !reuse && label < 2 { 17 } else { 14 };
+        let expected = if !want { str("untouched") } else if reuse { str(old[saved]) } else { str(labels[label], "-abcdef12") };
+        law(row, want, rc == 0, name[..] == expected[..] && rc == code);
+        row += 1;
+    } } } }
 }
