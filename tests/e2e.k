@@ -2,6 +2,13 @@ import std;
 import net;
 import kv_etcd from "..";
 fn main() {
+    var packet = str("");
+    assert(kv_etcd::secure_packet("localhost", 2379, "/etcdserverpb.KV/Put", "value", packet));
+    assert(packet[48..50] == "\x83\x87" && packet[packet.len - 10..] == "\0\0\0\0\x05value");
+    let auth = kv_etcd::Credentials { "localhost", 2379, "", "", "", 0 };
+    var before = kv_etcd::Identity { 9, 3, 2, 2 };
+    assert(kv_etcd::secure_put(-1, auth, "key", "v", 500, before) == 1 && before.revision == 2);
+    assert(kv_etcd::accept_write("\x0a\x08\x08\x09\x10\x07\x18\x03\x20\x02", before) == 0 && before.revision == 3 && before.member == 7);
     snapshot_checks();
     lease_checks();
     stream_checks();

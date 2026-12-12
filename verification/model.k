@@ -58,6 +58,7 @@ fn main() {
     snapshot_cases();
     lease_cases();
     renewal_cases();
+    secure_cases();
 }
 // Short, independent protobuf fixtures. Range failure distinguishes a missing
 // key from an existing key whose last write was at revision one.
@@ -311,4 +312,36 @@ fn renewal_cases() {
         let result = kv_etcd::select_renewal(group, 0);
         law(index, bits == 0, result >= 0, result == (if bits == 0 { 0 } else { -1 })); index += 1;
     }
+}
+
+fn secure_cases() {
+    var index = 4751;
+    for rev in 5 { for term in 4 { for mask in 32 {
+        var reply = str("\x0a\x08\x08\x09\x10\x07\x18\0\x20\0");
+        reply[7] = rev as u8; reply[9] = term as u8;
+        if (mask & 1) != 0 { reply[3] = 8; }
+        if (mask & 2) != 0 { reply[5] = 0; }
+        if (mask & 4) != 0 { reply[0] = 18; }
+        if (mask & 8) != 0 { reply.append("\x0a\0"); }
+        if (mask & 16) != 0 { reply.pop(); }
+        var prior = kv_etcd::Identity { 9, 3, 2, 2 };
+        let valid = rev > 2 && term >= 2 && mask == 0;
+        let rc = kv_etcd::accept_write(reply, prior);
+        let post = if valid { prior.member == 7 && prior.term == term as u64 && prior.revision == rev } else { prior.member == 3 && prior.term == 2 && prior.revision == 2 };
+        law(index, valid, rc == 0, prior.cluster == 9 && post); index += 1;
+    } } }
+    let hosts = ["localhost", "127.0.0.1", "", "a/b", "a\0b"];
+    let ports: i32[4] = [0, 1, 65535, 65536];
+    for h in hosts.len { for p in 4 { for n in [0, 16379, 16380] {
+        var input = str(""); for j in n { input.push(97); }
+        var out = str("prior");
+        let valid = h < 2 && (p == 1 || p == 2) && n <= 16379;
+        let ok = kv_etcd::secure_packet(hosts[h], ports[p], "/etcdserverpb.KV/Put", input, out);
+        var post = out[..] == "prior";
+        if ok && out.len > 55 + n {
+            let end = out.len - n;
+            post = out[..5] == "prior" && out[53..55] == "\x83\x87" && out[end..] == input[..] && out[end - 5] == 0 && out[end - 4] == 0 && out[end - 3] == 0 && (out[end - 2] as i64) * 256 + out[end - 1] == n;
+        }
+        law(index, valid, ok, post); index += 1;
+    } } }
 }

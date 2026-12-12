@@ -61,3 +61,14 @@ state.source.cluster 非零时要求响应来自该集群。这项检查发生�
 next_renewal(nodes, ms, keeper, items) 等待最早的续租时刻并确认一次续租，同刻按输入顺序处理。renew_batch(nodes, ms, keeper, items, steps) 连续执行 1–1000000 次，在首个错误返回，保留已确认进度。两者都阻塞调用线程，ms 是单次建连或请求的 1–60000 毫秒期限，另计调度等待。成功确认一次后，count 加一，due 与 expires 分别是发送前的单调毫秒时间加授予期限的三分之一及完整期限。时间只适用于当前进程，不要跨重启重放。首次成功前无本地时限保证。
 
 同一条 HTTP/2 流上每次仅有一个待确认请求。断线、流帧错误或任期回退后关闭连接，轮询提供的节点，每步最多尝试两轮加一次。仅在集群、租约 ID、成员、任期和期限符合条件时更新对应项。返回 13 表示租约不存在或已错过保守期限，停止批次并重新核对。其他失败也不能推断服务端未收到请求。重试不会自动创建新租约。只有收到响应才能核对集群 ID，调用方须确保端点可信。未提供 TLS、后台线程、调度延迟上界或任意网络分区下的存活保证。
+
+## 双向 TLS 上的 gRPC
+
+每次调用前建立新 TCP 连接 fd，返回后由调用方关闭。Credentials 按顺序借用服务端小写 DNS 名或 IPv4 字面量、端口、信任根、客户端证书 DER、客户端密钥及可信 UTC 时间 YYYYMMDDhhmmss。P-256 使用根证书 DER 和 RFC 5915 私钥 DER。证书限制见 [k-crypto-tls](https://github.com/kense-labs/k-crypto-tls/blob/963179603126624a4fcf6459ecc86f2153a62a8c/API.md)。只接受 h2，不降级。ms 范围 1–60000，套接字超时按记录设置，无法保证严格的总耗时。
+
+- secure_status(fd, auth, ms, out) 读取 Status 并核对成员、任期和提交进度。
+- secure_read(fd, auth, key, ms, point, value) 查询单键。预先设定 point.cluster，检查任期与修订下界。缺失键的 modified 为零。
+- secure_put(fd, auth, key, value, ms, prior) 根据预先可信的 Identity 检查回执。调用方负责确认目标，集群标识只能在收到回复后核对。仅当集群一致、任期未倒退、修订严格增加时更新 prior。即使返回失败写入也可能已生效，应查询再决定是否重试。
+- secure_snapshot(fd, auth, ms, limit, out, receipt) 接收到空缓冲区，沿用 snapshot_stream 的容量、摘要和尾部状态检查，不自动落盘。
+
+一次请求最多 16379 字节 protobuf。普通回复最多 65530 字节。快照数据上限 64 MiB。支持单流，未实现 TLS 票据、密钥更新、复用和自动重试。仅供实验。

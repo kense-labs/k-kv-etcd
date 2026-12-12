@@ -3,6 +3,7 @@ import std;
 import net;
 import os;
 import .internal.etcd_sha;
+import .internal.crypto_tls;
 import .internal.etcd_rpc;
 import .internal.h2;
 import .internal.codec_protobuf;
@@ -204,11 +205,15 @@ fn start_watch(fd: i64, key: const u8[:], from: i64, ms: i64, w: Watch&) -> i64 
     w = Watch { fd, key, .. }; return 0;
 }
 fn read_frame(w: Watch&, until: i64, pending: u8[>..]&, snapshot: bool = false) -> i64 {
-    var h = str(""); if !h2::read_exact(w.fd, until, 9, h) { return 6; }
+    var io = h2::Transport { .. };
+    return stream_frame(io, w, until, pending, snapshot);
+}
+fn stream_frame(io: h2::Transport&, w: Watch&, until: i64, pending: u8[>..]&, snapshot: bool) -> i64 {
+    var h = str(""); if !h2::take(io, w.fd, until, 9, h) { return 6; }
     let n = (h[0] as i64) * 65536 + (h[1] as i64) * 256 + h[2];
     let kind = h[3]; let flags = h[4]; let stream = h[8];
     if n > 16384 || h[5] != 0 || h[6] != 0 || h[7] != 0 || stream > 1 || (!w.settings && kind != 4) { return 8; }
-    var data = str(""); if !h2::read_exact(w.fd, until, n, data) { return 6; }
+    var data = str(""); if !h2::take(io, w.fd, until, n, data) { return 6; }
     var ack = str("");
     if kind == 4 {
         if stream != 0 || n % 6 != 0 { return 8; }
@@ -249,7 +254,7 @@ fn read_frame(w: Watch&, until: i64, pending: u8[>..]&, snapshot: bool = false) 
             h2::frame(ack, 8, 0, 0, credit); h2::frame(ack, 8, 0, 1, credit);
         }
     } else if kind < 10 { return 8; }
-    if ack.len > 0 && !h2::send(w.fd, until, ack) { return 6; }
+    if ack.len > 0 && !h2::transmit(io, w.fd, until, ack) { return 6; }
     return 0;
 }
 fn consume_watch(w: Watch&, message: const u8[:], cursor: Cursor&, value: u8[>..]&) -> i64 {
@@ -653,10 +658,14 @@ fn snapshot_stream(fd: i64, ms: i64, limit: i64, out: u8[>..]&, receipt: Snapsho
     if fd <= 0 || until == 0 || limit < 4096 || limit > 67108864 || out.len != 0 { return 1; }
     var call = etcd_rpc::Call { .. };
     if etcd_rpc::start_h2(call, fd, "/etcdserverpb.Maintenance/Snapshot", "", 65530, until) != 0 { return 6; }
+    var io = h2::Transport { .. };
+    return receive_snapshot(io, fd, until, limit, out, receipt);
+}
+fn receive_snapshot(io: h2::Transport&, fd: i64, until: i64, limit: i64, out: u8[>..]&, receipt: Snapshot&) -> i64 {
     var channel = Watch { fd: fd, .. };
     var pending = str(""); var stage = str(""); var state = Snapshot { .. };
     for frame in 65536 {
-        let code = read_frame(channel, until, pending, true);
+        let code = stream_frame(io, channel, until, pending, true);
         if code == 9 {
             if !state.sealed || pending.len != 0 { return 10; }
             stage.append(state.hash);
@@ -899,4 +908,75 @@ fn renew_batch(nodes: const Endpoint[:], ms: i64, k: Keeper&, items: Renewal[:],
     if steps < 1 || steps > 1000000 { return 1; }
     for i in steps { let rc = next_renewal(nodes, ms, k, items); if rc != 0 { return rc; } }
     return 0;
+}
+
+struct Credentials {
+    host:  const u8[:],
+    port:  i32,
+    trust: const u8[:],
+    leaf:  const u8[:],
+    key:   const u8[:],
+    utc:   i64,
+}
+// One authenticated connection per RPC. The caller owns the connected socket.
+fn secure_packet(host: const u8[:], port: i32, path: const u8[:], input: const u8[:], out: u8[>..]&) -> bool {
+    if host.len == 0 || host.len > 253 || port < 1 || port > 65535 || !etcd_rpc::valid_path(path) { return false; }
+    for c in host { if !((c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 45 || c == 46) { return false; } }
+    var msg = str("");
+    if etcd_rpc::encode(input, 16379, msg) != 0 { return false; }
+    return h2::request_bytes(path, msg, out, true, str(host, ":", port));
+}
+fn secure_start(io: h2::Transport&, fd: i64, auth: const Credentials&, path: const u8[:], input: const u8[:], until: i64) -> i64 {
+    var wire = str("");
+    if !io.secure || fd <= 0 || until == 0 || !secure_packet(auth.host, auth.port, path, input, wire) { return 1; }
+    if !h2::timed(fd, until) || !crypto_tls::mutual_h2(fd, auth.host, auth.trust, auth.utc, auth.leaf, auth.key, io.channel) { return 6; }
+    if !h2::transmit(io, fd, until, wire) { return 6; }
+    return 0;
+}
+fn secure_snapshot(fd: i64, auth: const Credentials&, ms: i64, limit: i64, out: u8[>..]&, receipt: Snapshot&) -> i64 {
+    if limit < 4096 || limit > 67108864 || out.len != 0 { return 1; }
+    let until = h2::deadline(ms);
+    var io = h2::Transport { secure: true, .. }; defer crypto_tls::reset(io.channel);
+    let rc = secure_start(io, fd, auth, "/etcdserverpb.Maintenance/Snapshot", "", until);
+    if rc != 0 { return rc; }
+    return receive_snapshot(io, fd, until, limit, out, receipt);
+}
+fn secure_rpc(fd: i64, auth: const Credentials&, path: const u8[:], input: const u8[:], ms: i64, reply: u8[>..]&) -> i64 {
+    let until = h2::deadline(ms);
+    var io = h2::Transport { secure: true, .. }; defer crypto_tls::reset(io.channel);
+    let rc = secure_start(io, fd, auth, path, input, until);
+    if rc != 0 { return rc; }
+    var body = str(""); var code = -1;
+    if h2::receive_stream(io, fd, until, false, path, 65530, body, code) != 0 || code != 0 { return 6; }
+    if clock_ns() > until || etcd_rpc::decode(body, 65530, reply) != 0 { return 6; }
+    return 0;
+}
+fn secure_status(fd: i64, auth: const Credentials&, ms: i64, out: Status&) -> i64 {
+    var reply = str("");
+    let rc = secure_rpc(fd, auth, "/etcdserverpb.Maintenance/Status", "", ms, reply);
+    if rc != 0 { return rc; }
+    return decode_status(reply, out);
+}
+fn secure_read(fd: i64, auth: const Credentials&, key: const u8[:], ms: i64, point: ReadPoint&, value: u8[>..]&) -> i64 {
+    if key.len == 0 || key.len > 4096 || point.cluster == 0 || point.revision < 0 { return 1; }
+    var input = str(""); blob(input, 10, key); var reply = str("");
+    let rc = secure_rpc(fd, auth, "/etcdserverpb.KV/Range", input, ms, reply);
+    if rc != 0 { return rc; }
+    return accept_read(key, reply, 0, point, value);
+}
+fn accept_write(raw: const u8[:], prior: Identity&) -> i64 {
+    var fields_out: codec_protobuf::Field[>..] = []; var id = Identity { .. };
+    if !fields(raw, fields_out) || fields_out.len != 1 { return 1; }
+    let f = fields_out[0];
+    if f.number != 1 || f.wire != 2 || !parse_identity(raw[f.payload..f.stop], id) || id.revision < 1 { return 1; }
+    if id.cluster != prior.cluster { return 2; }
+    if id.term < prior.term || id.revision <= prior.revision { return 5; }
+    prior = id; return 0;
+}
+fn secure_put(fd: i64, auth: const Credentials&, key: const u8[:], value: const u8[:], ms: i64, prior: Identity&) -> i64 {
+    if key.len == 0 || key.len > 4096 || value.len > 16370 || prior.cluster == 0 || prior.revision < 0 { return 1; }
+    var input = str(""); blob(input, 10, key); blob(input, 18, value); var reply = str("");
+    let rc = secure_rpc(fd, auth, "/etcdserverpb.KV/Put", input, ms, reply);
+    if rc != 0 { return rc; }
+    return accept_write(reply, prior);
 }
