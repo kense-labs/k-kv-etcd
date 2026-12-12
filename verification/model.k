@@ -52,6 +52,8 @@ fn main() {
         law(n, want, rc == 0, post); n += 1;
     } } }
     for i in 864 { txn(i); }
+    for i in 336 { read_point(i); }
+    for i in 144 { member(i); }
 }
 // Short, independent protobuf fixtures. Range failure distinguishes a missing
 // key from an existing key whose last write was at revision one.
@@ -83,4 +85,41 @@ fn txn(i: i64) {
     let lost = acceptable && ((mode == 7 && expected != 1) || (mode == 8 && expected != 0));
     let post = revision == (if success { rv } else { prior }) && (code == 7) == lost && (code == 0 || code == 1 || code == 5 || code == 7);
     law(594 + i, success, code == 0, post);
+}
+
+fn read_point(i: i64) {
+    let cluster = i % 3; let term = i / 3 % 4; let revision = i / 12 % 4; let fault = i / 48;
+    var msg = str("\x0a\x08\x08"); msg.push(cluster as u8); msg.append("\x10\x09\x18"); msg.push(revision as u8);
+    msg.push(32); msg.push(term as u8);
+    if fault != 1 { msg.append("\x12\x08\x0a\x01k\x18\x02\x2a\x01v\x20\x01"); }
+    if fault == 2 { msg[5] = 0; }
+    if fault == 3 { msg[14] = 120; }
+    if fault == 4 { msg.pop(); }
+    if fault == 5 { msg.append("\x18\x01"); }
+    if fault == 6 { msg[16] = 4; }
+    var point = kv_etcd::ReadPoint { 1, 4, 2, 2, 1, 5 }; var value = str("old");
+    let ok = kv_etcd::accept_read("k", msg, 0, point, value) == 0;
+    let want = cluster == 1 && term >= 2 && revision >= 2 && fault <= 1;
+    let post = if want { point.cluster == 1 && point.member == 9 && point.term == (term as u64) && point.revision == revision && point.index == 0 && point.modified == (if fault == 1 { 0 } else { 2 }) && value[..] == (if fault == 1 { "" } else { "v" }) }
+        else { point.cluster == 1 && point.member == 4 && point.term == 2 && point.revision == 2 && point.modified == 1 && point.index == 5 && value[..] == "old" };
+    law(1458 + i, want, ok, post);
+}
+fn member(i: i64) {
+    let commit = i % 3; let applied = i / 3 % 3; let learner = i / 9 % 2; let fault = i / 18;
+    var msg = str("\x0a\x08\x08\x01\x10\x09\x18\x02\x20\x03\x20\x04\x28");
+    msg.push(commit as u8); msg.append("\x30\x03\x38"); msg.push(applied as u8);
+    msg.push(80); msg.push(learner as u8);
+    if fault == 1 { msg[11] = 9; }
+    if fault == 2 { msg[11] = 0; }
+    if fault == 3 { msg[15] = 4; }
+    if fault == 4 { msg.append("\x42\x01x"); }
+    if fault == 5 { msg[19] = 2; }
+    if fault == 6 { msg.append("\x20\x04"); }
+    if fault == 7 { msg.pop(); }
+    var state = kv_etcd::Status { leader: 42, applied: 7, .. };
+    let ok = kv_etcd::decode_status(msg, state) == 0;
+    let want = applied > 0 && applied <= commit && (fault == 0 || (fault == 1 && learner == 0));
+    let post = if want { state.leader == (if fault == 0 { 4 } else { 9 }) && state.applied == (applied as u64) && state.committed == (commit as u64) && state.learner == (learner == 1) && state.node.cluster == 1 && state.node.term == 3 && state.node.member == 9 && state.node.revision == 2 }
+        else { state.leader == 42 && state.applied == 7 && state.node.cluster == 0 && !state.learner };
+    law(1794 + i, want, ok, post);
 }

@@ -6,7 +6,7 @@ import .internal.h2;
 import .internal.codec_protobuf;
 struct Cursor { revision: i64 = 0, exists: bool = false }
 fn etcd_diagnostic(code: i64) -> const u8[:] {
-    if code == 0 { return "ok"; } if code == 1 { return "bad request or protobuf"; } if code == 2 { return "wrong watch or key"; } if code == 3 { return "canceled or compacted"; } if code == 4 { return "fragment requires reassembly"; } if code == 5 { return "stale revision"; } if code == 6 { return "RPC failed, reconcile before retry"; } if code == 7 { return "comparison failed"; } return "watch closed or malformed";
+    if code == 0 { return "ok"; } if code == 1 { return "bad request or protobuf"; } if code == 2 { return "wrong watch, key or cluster"; } if code == 3 { return "canceled or compacted"; } if code == 4 { return "fragment requires reassembly"; } if code == 5 { return "stale revision"; } if code == 6 { return "RPC failed, reconcile before retry"; } if code == 7 { return "comparison failed"; } return "watch closed or malformed";
 }
 fn fields(s: const u8[:], out: codec_protobuf::Field[>..]&) -> bool {
     var pos = 0; if codec_protobuf::parse_message(s, 0, out, pos) != 0 { return false; }
@@ -334,4 +334,91 @@ fn compare_key(fd: i64, key: const u8[:], expected: i64, value: const u8[:], rem
     var request = str(""); let rc = encode_compare(key, expected, value, remove, request); if rc != 0 { return rc; }
     var reply = str(""); let status = rpc(fd, "Txn", request, ms, reply); if status != 0 { return status; }
     return decode_compare(key, expected, remove, reply, revision);
+}
+
+// The member and cluster IDs are unsigned on the wire. Never narrow them to revisions.
+struct Identity { cluster: u64 = 0, member: u64 = 0, term: u64 = 0, revision: i64 = 0 }
+struct Status { node: Identity = Identity { .. }, leader: u64 = 0, committed: u64 = 0, applied: u64 = 0, learner: bool = false }
+struct Endpoint { host: u8[..255] = "", port: i32 = 0 }
+struct ReadPoint { cluster: u64 = 0, member: u64 = 0, term: u64 = 0, revision: i64 = 0, modified: i64 = 0, index: i64 = 0 }
+fn parse_identity(raw: const u8[:], out: Identity&) -> bool {
+    var attrs: codec_protobuf::Field[>..] = [];
+    if !fields(raw, attrs) { return false; }
+    var id = Identity { .. };
+    for f in attrs {
+        if f.number <= 4 && f.wire != 0 { return false; }
+        if f.number == 1 { id.cluster = f.bits; }
+        if f.number == 2 { id.member = f.bits; }
+        if f.number == 3 {
+            if f.bits > 9223372036854775807 { return false; }
+            id.revision = f.bits as i64;
+        }
+        if f.number == 4 { id.term = f.bits; }
+    }
+    if id.cluster == 0 || id.member == 0 || id.term == 0 { return false; }
+    out = id; return true;
+}
+fn decode_status(raw: const u8[:], out: Status&) -> i64 {
+    if raw.len > 65530 { return 1; }
+    var attrs: codec_protobuf::Field[>..] = [];
+    if !fields(raw, attrs) { return 1; }
+    var result = Status { .. }; var term: u64 = 0;
+    for f in attrs {
+        if f.number == 1 {
+            if f.wire != 2 || !parse_identity(raw[f.payload..f.stop], result.node) { return 1; }
+        } else if f.number >= 4 && f.number <= 7 {
+            if f.wire != 0 { return 1; }
+            if f.number == 4 { result.leader = f.bits; }
+            if f.number == 5 { result.committed = f.bits; }
+            if f.number == 6 { term = f.bits; }
+            if f.number == 7 { result.applied = f.bits; }
+        } else if f.number == 8 { return 6; }
+        else if f.number == 10 {
+            if f.wire != 0 || f.bits > 1 { return 1; } result.learner = f.bits == 1;
+        }
+    }
+    if result.leader == 0 || term == 0 || result.node.term != term || result.applied == 0 || result.applied > result.committed { return 1; }
+    if result.learner && result.node.member == result.leader { return 1; }
+    out = result; return 0;
+}
+fn member_status(fd: i64, ms: i64, out: Status&) -> i64 {
+    if fd <= 0 || ms < 1 || ms > 60000 { return 1; }
+    var raw = str(""); var status = -1;
+    if etcd_rpc::unary(fd, "/etcdserverpb.Maintenance/Status", "", 65530, ms, raw, status) != 0 || status != 0 { return 6; }
+    return decode_status(raw, out);
+}
+// A normal Range request uses linearizable reads. Check identity on the Range
+// response itself, without relying on a previous connection to the same address.
+fn accept_read(key: const u8[:], raw: const u8[:], index: i64, point: ReadPoint&, value: u8[>..]&) -> i64 {
+    if point.cluster == 0 || point.revision < 0 || index < 0 || raw.len > 65530 { return 1; }
+    var attrs: codec_protobuf::Field[>..] = []; var id = Identity { .. };
+    if !fields(raw, attrs) { return 1; }
+    for f in attrs {
+        if f.number == 1 && (f.wire != 2 || !parse_identity(raw[f.payload..f.stop], id)) { return 1; }
+    }
+    if id.cluster != point.cluster { return 2; }
+    if id.term < point.term || id.revision < point.revision { return 5; }
+    var rows: Entry[>..] = []; var rv = point.revision;
+    let code = decode_range(key, "", raw, rows, rv); if code != 0 { return code; }
+    var modified = 0; var saved = str("");
+    if rows.len == 1 {
+        modified = rows[0].modified; saved.append(raw[rows[0].value..rows[0].value_end]);
+    }
+    point = ReadPoint { id.cluster, id.member, id.term, rv, modified, index };
+    value.clear(); value.append(saved); return 0;
+}
+fn read_cluster(nodes: const Endpoint[:], key: const u8[:], ms: i64, point: ReadPoint&, value: u8[>..]&) -> i64 {
+    if point.cluster == 0 || point.revision < 0 || key.len == 0 || key.len > 4096 || nodes.len < 1 || nodes.len > 32 || ms < 1 || ms > 60000 { return 1; }
+    for node in nodes { if node.host.len == 0 || contains(node.host, 0) || node.port <= 0 || node.port > 65535 { return 1; } }
+    var input = str(""); blob(input, 10, key);
+    var last = 6;
+    for i in nodes.len {
+        let fd = net::connect_tcp(nodes[i].host, nodes[i].port, ms as i32);
+        if fd <= 0 { continue; }
+        var reply = str(""); let rc = rpc(fd, "Range", input, ms, reply); net::close(fd);
+        if rc != 0 { continue; }
+        last = accept_read(key, reply, i, point, value);
+        if last == 0 { return 0; }
+    }
+    return last;
 }

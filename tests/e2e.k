@@ -2,6 +2,7 @@ import std;
 import net;
 import kv_etcd from "..";
 fn main() {
+    cluster_reads();
     conditional();
     let put = "\x5a\x0a\x12\x08\x0a\x01k\x18\x01\x2a\x01v";
     let empty = "\x5a\x07\x12\x05\x0a\x01k\x18\x02";
@@ -63,4 +64,23 @@ fn conditional() {
     var large = str(""); for j in 16370 { large.push(1); }
     assert(kv_etcd::encode_compare("k", 0, large, false, msg) == 1);
     assert(kv_etcd::encode_compare("k", 0, "", false, msg) == 0);
+}
+fn cluster_reads() {
+    let high = "\xff\xff\xff\xff\xff\xff\xff\xff\xff\x01";
+    var header = str("\x0a\x1a\x08", high, "\x10", high, "\x18\x09\x20\x07");
+    var msg = str(header, "\x20", high, "\x28\x20\x30\x07\x38\x1f");
+    var state = kv_etcd::Status { .. };
+    assert(kv_etcd::decode_status(msg, state) == 0 && state.leader == state.node.member && state.leader == state.node.cluster && state.node.cluster > 9223372036854775807);
+    for i in msg.len {
+        var prior = kv_etcd::Status { leader: 9, .. };
+        assert(kv_etcd::decode_status(msg[..i], prior) != 0 && prior.leader == 9);
+    }
+    var point = kv_etcd::ReadPoint { cluster: state.node.cluster, .. }; var value = str("old");
+    header.append("\x12\x05\x0a\x01k\x18\x06\x20\x01");
+    assert(kv_etcd::accept_read("k", header, 1, point, value) == 0 && point.revision == 9 && point.modified == 6 && point.index == 1 && value.len == 0);
+    value.append("keep");
+    assert(kv_etcd::accept_read("k", "\x0a\x08\x08\x01\x10\x02\x18\x0a\x20\x08", 0, point, value) == 2);
+    let invalid = [kv_etcd::Endpoint { "127.0.0.1", 0 }];
+    assert(kv_etcd::read_cluster(invalid, "k", 100, point, value) == 1);
+    assert(point.revision == 9 && point.modified == 6 && point.term == 7 && point.member == state.node.member && value[..] == "keep");
 }
