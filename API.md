@@ -72,3 +72,15 @@ next_renewal(nodes, ms, keeper, items) 等待最早的续租时刻并确认一�
 - secure_snapshot(fd, auth, ms, limit, out, receipt) 接收到空缓冲区，沿用 snapshot_stream 的容量、摘要和尾部状态检查，不自动落盘。
 
 一次请求最多 16379 字节 protobuf。普通回复最多 65530 字节。快照数据上限 64 MiB。支持单流，未实现 TLS 票据、密钥更新、复用和自动重试。仅供实验。
+
+## 双向 TLS 的事务、Watch 和租约
+
+继续使用 Credentials 和调用方持有的 TCP 句柄。每次一元请求、每个 Watch 和每个续租流分别使用新连接。以下接口不自动重试写入。
+
+- secure_compare(fd, auth, key, expected, value, remove, ms, prior) 以键的修改修订作条件，expected 为 0 表示要求键缺失。仅在集群一致、任期未回退、修订增加且事务结果匹配时更新 Identity。条件不成立返回 7，prior 不变。
+- secure_watch(fd, auth, key, from, cluster, ms, stream) 从正修订 from 开始，stream 使用新建或已 reset_stream 的 SecureStream。secure_next(stream, ms, cursor, value) 每次返回创建确认、进度或一条事件。确认和进度不推进游标。事件必须属于目标集群与键，修订不早于 from，严格递增且不超过响应头修订。整批校验后按顺序逐条交付。最多接收 4 MiB 单条 gRPC 消息，不支持碎片标志。单独保存游标与值，断线后从游标加一重新订阅。
+- secure_compact(fd, auth, through, ms, prior) 要求 through 在已知修订范围内。Watch 返回 3 且 stream.w.compacted 为正时，可用 secure_refresh(fd, auth, key, cluster, ms, cursor, value) 线性一致读取并按响应头修订更新游标，包含键缺失的情形。
+- secure_lease(fd, auth, method, id, ttl, keys, ms, state, rows, raw) 使用与 lease_request 相同的四种方法。预设 state.source.cluster，键列表是 raw 的偏移。secure_put 的可选末参数 lease 指定租约 ID，默认 0。
+- secure_keep_open(fd, auth, cluster, ms, stream) 建立长连接。secure_pulse(stream, id, ms, reply) 在同一双向流上依次续租。TTL 为零表示租约已失效。调用方负责续租时机。
+
+同一流仅供单个调用者依次使用。结束或失败后调用 reset_stream(stream) 并关闭原始 fd。重置不会关闭外部句柄。网络失败时写入可能已执行，集群 ID 在响应阶段核对。未提供跨资源原子更新或生产级 TLS 保证。

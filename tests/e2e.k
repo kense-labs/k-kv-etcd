@@ -9,6 +9,7 @@ fn main() {
     var before = kv_etcd::Identity { 9, 3, 2, 2 };
     assert(kv_etcd::secure_put(-1, auth, "key", "v", 500, before) == 1 && before.revision == 2);
     assert(kv_etcd::accept_write("\x0a\x08\x08\x09\x10\x07\x18\x03\x20\x02", before) == 0 && before.revision == 3 && before.member == 7);
+    secure_stream_checks();
     snapshot_checks();
     lease_checks();
     stream_checks();
@@ -198,4 +199,19 @@ fn stream_checks() {
         if i == 0 { assert(rc == 0 && lease.id == 10 && ch.window == 0 && ch.connection == 65521); }
         else { assert(rc != 0 && lease.id == 9 && lease.ttl == 6); }
     }
+}
+
+fn secure_stream_checks() {
+    var stream = kv_etcd::SecureStream { .. };
+    stream.w = kv_etcd::Watch { fd: 1, key: "k", .. }; stream.floor = 3; stream.cluster = 9;
+    let head = "\x0a\x08\x08\x09\x10\x07\x18\x04\x20\x02\x10\x01";
+    stream.pending.append("\0\0\0\0\x0e"); stream.pending.append(head); stream.pending.append("\x18\x01");
+    stream.pending.append("\0\0\0\0\x23"); stream.pending.append(head);
+    stream.pending.append("\x5a\x0a\x12\x08\x0a\x01k\x18\x03\x2a\x01v\x5a\x09\x08\x01\x12\x05\x0a\x01k\x18\x04");
+    var cursor = kv_etcd::Cursor { 2, true }; var data = str("previous");
+    assert(kv_etcd::secure_next(stream, 500, cursor, data) == 0 && cursor.revision == 2 && data[..] == "previous");
+    assert(kv_etcd::secure_next(stream, 500, cursor, data) == 0 && cursor.revision == 3 && data[..] == "v");
+    assert(kv_etcd::secure_next(stream, 500, cursor, data) == 0 && cursor.revision == 4 && !cursor.exists && data.len == 0);
+    stream.pending.append("\0\0\0\0\x10"); stream.pending.append(head); stream.pending.append("\x20\x01\x28\x04");
+    assert(kv_etcd::secure_next(stream, 500, cursor, data) == 3 && stream.w.compacted == 4 && stream.w.fd == 0 && cursor.revision == 4);
 }

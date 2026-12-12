@@ -120,11 +120,11 @@ fn request_bytes(path: const u8[:], packet: const u8[:], out: u8[>..]&, finish:b
     literal(h, "content-type", "application/grpc"); literal(h, "te", "trailers");
     frame(out, 1, 4, 1, h); frame(out, 0, if finish {1} else {0}, 1, packet); return true;
 }
-root struct Transport {
+struct Transport {
     secure: bool = false,
     channel: crypto_tls::Channel = crypto_tls::Channel { .. },
-    pending: u8[>..] = [],
-    pos: i64 = 0
+    pos: i64 = 0,
+    pending: u8[>..] = []
 }
 fn transmit(io: Transport&, fd: i64, until: i64, data: const u8[:]) -> bool {
     if !io.secure { return send(fd, until, data); }

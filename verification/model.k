@@ -59,6 +59,7 @@ fn main() {
     lease_cases();
     renewal_cases();
     secure_cases();
+    stream_cases();
 }
 // Short, independent protobuf fixtures. Range failure distinguishes a missing
 // key from an existing key whose last write was at revision one.
@@ -344,4 +345,63 @@ fn secure_cases() {
         }
         law(index, valid, ok, post); index += 1;
     } } }
+}
+fn stream_cases() {
+    var index = 5451;
+    // A single WatchResponse containing a PUT followed by a DELETE.
+    for a in 5 { for b in 6 { for fault in 12 {
+        var msg = str("\x0a\x08\x08\x09\x10\x07\x18\x04\x20\x02\x10\x01");
+        msg.append("\x5a\x0a\x12\x08\x0a\x01k\x18"); msg.push(a as u8); msg.append("\x2a\x01v");
+        msg.append("\x5a\x09\x08\x01\x12\x05\x0a\x01k\x18"); msg.push(b as u8);
+        if fault == 1 { msg[3] = 8; }
+        if fault == 2 { msg[11] = 2; }
+        if fault == 3 { msg[32] = 120; }
+        if fault == 4 { msg.pop(); }
+        if fault == 5 { msg.append("\x38\x01"); }
+        if fault == 6 { msg.append("\x18\x01"); }
+        if fault == 7 { msg.append("\x20\x01\x28\x03"); }
+        if fault == 8 { msg[5] = 0; }
+        if fault == 9 { msg[9] = 0; }
+        if fault == 10 { msg.append("\x10\x01"); }
+        var stream = kv_etcd::SecureStream { .. };
+        stream.cluster = 9; stream.floor = 2;
+        stream.w = kv_etcd::Watch { fd: 1, key: "k", created: fault != 11, .. };
+        stream.pending.append("\0\0\0\0"); stream.pending.push(msg.len as u8); stream.pending.append(msg);
+        var cursor = kv_etcd::Cursor { 0, false }; var value = str("prior");
+        let ok = kv_etcd::secure_next(stream, 1000, cursor, value) == 0;
+        let expected = fault == 0 && a >= 2 && a < b && b <= 4;
+        var post = cursor.revision == 0 && !cursor.exists && value[..] == "prior" && stream.w.fd == 0 && stream.changes.len == 0 && stream.pending.len == 0 && stream.batch.len == 0;
+        if ok {
+            post = cursor.revision == a && cursor.exists && value[..] == "v" && stream.changes.len == 2 && stream.pos == 1;
+            if post {
+                post = kv_etcd::secure_next(stream, 1000, cursor, value) == 0 && cursor.revision == b && !cursor.exists && value.len == 0 && stream.changes.len == 0 && stream.batch.len == 0;
+            }
+        }
+        law(index, expected, ok, post); index += 1;
+    } } }
+    for rev in 5 { for term in 4 { for mask in 16 {
+        var msg = str("\x0a\x08\x08\x09\x10\x07\x18\0\x20\0\x10\x01\x1a\x06\x12\x04\x0a\x02\x18\0");
+        msg[7] = rev as u8; msg[9] = term as u8; msg[19] = rev as u8;
+        if (mask & 1) != 0 { msg[3] = 8; }
+        if (mask & 2) != 0 { msg[5] = 0; }
+        if (mask & 4) != 0 { msg[19] = 1; }
+        if (mask & 8) != 0 { msg[14] = 26; }
+        var id = kv_etcd::Identity { 9, 3, 2, 2 };
+        let ok = kv_etcd::accept_compare("k", 1, false, msg, id) == 0;
+        let expected = rev > 2 && term >= 2 && mask == 0;
+        let post = if expected { id.member == 7 && id.term == term as u64 && id.revision == rev } else { id.member == 3 && id.term == 2 && id.revision == 2 };
+        law(index, expected, ok, id.cluster == 9 && post); index += 1;
+    } } }
+    for ttl in 4 { for mask in 16 {
+        var msg = str("\x0a\x08\x08\x09\x10\x07\x18\x03\x20\x02\x10\x06\x18"); msg.push(ttl as u8);
+        if (mask & 1) != 0 { msg[3] = 8; }
+        if (mask & 2) != 0 { msg[11] = 5; }
+        if (mask & 4) != 0 { msg[5] = 0; }
+        if (mask & 8) != 0 { msg.append("\x18\x01"); }
+        var lease = kv_etcd::Lease { source: kv_etcd::Identity { cluster: 9, .. }, id: 6, ttl: 7, exists: true, .. };
+        var rows: kv_etcd::LeaseKey[>..] = [];
+        let ok = kv_etcd::decode_lease("LeaseKeepAlive", 6, false, msg, lease, rows) == 0;
+        let post = if mask == 0 { lease.ttl == ttl && lease.exists == (ttl > 0) && lease.source.member == 7 } else { lease.ttl == 7 && lease.exists && lease.source.member == 0 };
+        law(index, mask == 0, ok, lease.id == 6 && lease.source.cluster == 9 && rows.len == 0 && post); index += 1;
+    } }
 }
