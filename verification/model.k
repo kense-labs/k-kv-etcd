@@ -55,6 +55,7 @@ fn main() {
     for i in 336 { read_point(i); }
     for i in 144 { member(i); }
     for i in 480 { membership(i); }
+    snapshot_cases();
 }
 // Short, independent protobuf fixtures. Range failure distinguishes a missing
 // key from an existing key whose last write was at revision one.
@@ -173,4 +174,38 @@ fn membership(i: i64) {
         if old == 2 { safe = safe && view.members[1].learner == (which == 2) && view.members[1].peers[0][..] == "http://b:2"; }
     }
     law(1938 + i, want, ok, safe);
+}
+
+fn snapshot_cases() {
+    let sizes = [0, 1, 7, 8, 9, 16, 23, 24];
+    let remaining = [0, 1, 7, 8, 9, 15, 16, 17];
+    var zeros: u8[4096] = [0; 4096];
+    var index = 2418;
+    for size in sizes { for left in remaining { for fault in 8 {
+        var raw = str("\x10"); raw.push(left as u8);
+        tagged(raw, 26, zeros[..size]);
+        tagged(raw, 34, if fault == 1 { "3.6" } else { "3.7" });
+        if fault == 2 { raw.append("\x10\0"); }
+        if fault == 3 { raw.pop(); }
+        if fault == 4 { raw.append("\x1a\0"); }
+        if fault == 5 { raw.append("\x22\0"); }
+        var stage = str(zeros[..4080]);
+        var state = kv_etcd::Snapshot { bytes: 4080, chunks: 1, remaining: 16, version: "3.7", sealed: fault == 6, .. };
+        let rc = kv_etcd::snapshot_chunk(raw, if fault == 7 { 4095 } else { 4096 }, stage, state);
+        let expected = fault == 0 && size > 0 && size + left == 16;
+        let n = if expected { 4080 + size } else { 4080 };
+        let post = stage.len == n && stage[..] == zeros[..n] && state.bytes == n && state.chunks == (if expected { 2 } else { 1 }) && state.remaining == (if expected { left } else { 16 }) && state.version[..] == "3.7" && state.sealed == (fault == 6);
+        law(index, expected, rc == 0, post); index += 1;
+    } } }
+    let digest = "\xad\x7f\xac\xb2\x58\x6f\xc6\xe9\x66\xc0\x04\xd7\xd1\xd1\x6b\x02\x4f\x58\x05\xff\x7c\xb4\x7c\x7a\x85\xda\xbd\x8b\x48\x89\x2c\xa7";
+    for i in 257 {
+        var raw = str("\x1a\x20", digest);
+        if i < 256 { raw[2 + i / 8] ^= (1 << (i % 8)) as u8; }
+        var stage = str(zeros);
+        var state = kv_etcd::Snapshot { bytes: 4096, chunks: 1, .. };
+        let rc = kv_etcd::snapshot_chunk(raw, 4096, stage, state);
+        let expected = i == 256;
+        let post = rc == (if expected { 0 } else { 11 }) && stage[..] == zeros[..] && state.bytes == 4096 && state.chunks == 1 && state.sealed == expected && state.hash[..] == (if expected { digest } else { zeros[..32] });
+        law(index, expected, rc == 0, post); index += 1;
+    }
 }

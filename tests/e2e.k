@@ -2,6 +2,7 @@ import std;
 import net;
 import kv_etcd from "..";
 fn main() {
+    snapshot_checks();
     member_checks();
     cluster_reads();
     conditional();
@@ -108,5 +109,37 @@ fn member_checks() {
         var bad = str(msg); kv_etcd::blob(bad, 18, duplicate);
         assert(kv_etcd::accept_members("MemberList", 0, "", bad, view) != 0);
         assert(view.source.cluster == 1 && view.members.len == 2 && view.members[1].id == id && view.members[1].learner);
+    }
+}
+
+fn data_frame(bytes: const u8[:]) -> u8[>..] {
+    var frame = str("\0"); frame.push((bytes.len >> 8) as u8); frame.push((bytes.len & 255) as u8);
+    frame.append("\0\0\0\0\0\x01"); frame.append(bytes); return frame;
+}
+fn snapshot_checks() {
+    let headers = "\0\0\0\x04\0\0\0\0\0\0\0\x0e\x01\x04\0\0\0\x01\x88\x5f\x8b\x1d\x75\xd0\x62\x0d\x26\x3d\x4c\x4d\x65\x64";
+    let digest = "\xad\x7f\xac\xb2\x58\x6f\xc6\xe9\x66\xc0\x04\xd7\xd1\xd1\x6b\x02\x4f\x58\x05\xff\x7c\xb4\x7c\x7a\x85\xda\xbd\x8b\x48\x89\x2c\xa7";
+    let trailer = "\0\0\x0f\x01\x05\0\0\0\x01\0\x0bgrpc-status\x01";
+    let listener = net::listen_tcp("127.0.0.1", 0); assert(listener > 0); defer net::close(listener);
+    var page: u8[4096] = [0; 4096];
+    for i in 10 {
+        let fd = net::connect_tcp("127.0.0.1", net::local_port(listener), 500); assert(fd > 0); defer net::close(fd);
+        let peer = net::accept(listener, 500); assert(peer > 0); defer net::close(peer);
+        var packet = str("\0\0\0\x10\x03\x1a\x80\x20", page);
+        let seal = str("\0\0\0\0\x22\x1a\x20", digest);
+        if i != 1 { packet.append(seal); }
+        if i == 2 { packet[packet.len - 1] ^= 1; }
+        if i == 3 { packet.append(seal); }
+        if i == 4 { packet.push(0); }
+        if i == 5 { packet[0] = 1; }
+        if i == 6 { packet[3] = 255; }
+        var wire = str(headers, data_frame(packet[..2]), data_frame(packet[2..31]), data_frame(packet[31..]));
+        if i != 7 { wire.append(trailer); wire.push(if i == 8 { '7' } else { '0' }); }
+        if i == 9 { wire.pop(); }
+        assert(net::write_all(peer, wire) && net::shutdown_write(peer));
+        var receipt = kv_etcd::Snapshot { bytes: 77, .. }; var out = str("");
+        let code = kv_etcd::snapshot_stream(fd, 1000, 4096, out, receipt);
+        if i == 0 { assert(code == 0 && out.len == 4128 && out[..4096] == page[..] && out[4096..] == digest && receipt.sealed && receipt.bytes == 4096 && receipt.hash[..] == digest); }
+        else { assert(code != 0 && out.len == 0 && receipt.bytes == 77 && !receipt.sealed); }
     }
 }

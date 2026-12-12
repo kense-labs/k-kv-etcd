@@ -1,11 +1,14 @@
 namespace kv_etcd;
 import std;
 import net;
+import os;
+import .internal.etcd_sha;
 import .internal.etcd_rpc;
 import .internal.h2;
 import .internal.codec_protobuf;
 struct Cursor { revision: i64 = 0, exists: bool = false }
 fn etcd_diagnostic(code: i64) -> const u8[:] {
+    if code == 10 { return "incomplete or inconsistent snapshot"; } if code == 11 { return "snapshot checksum mismatch"; } if code == 12 { return "snapshot publication failed"; }
     if code == 0 { return "ok"; } if code == 1 { return "bad request or protobuf"; } if code == 2 { return "wrong watch, key or cluster"; } if code == 3 { return "canceled or compacted"; } if code == 4 { return "fragment requires reassembly"; } if code == 5 { return "stale revision"; } if code == 6 { return "RPC failed, reconcile before retry"; } if code == 7 { return "comparison failed"; } return "watch closed or malformed";
 }
 fn fields(s: const u8[:], out: codec_protobuf::Field[>..]&) -> bool {
@@ -198,7 +201,7 @@ fn start_watch(fd: i64, key: const u8[:], from: i64, ms: i64, w: Watch&) -> i64 
     if !h2::send(fd, until, wire) { return 6; }
     w = Watch { fd, key, .. }; return 0;
 }
-fn read_frame(w: Watch&, until: i64, pending: u8[>..]&) -> i64 {
+fn read_frame(w: Watch&, until: i64, pending: u8[>..]&, snapshot: bool = false) -> i64 {
     var h = str(""); if !h2::read_exact(w.fd, until, 9, h) { return 6; }
     let n = (h[0] as i64) * 65536 + (h[1] as i64) * 256 + h[2];
     let kind = h[3]; let flags = h[4]; let stream = h[8];
@@ -221,6 +224,10 @@ fn read_frame(w: Watch&, until: i64, pending: u8[>..]&) -> i64 {
         if n != 4 || ((data[0] & 127) == 0 && data[1] == 0 && data[2] == 0 && data[3] == 0) { return 8; }
     } else if kind == 1 {
         var status: i64 = -1;
+        if snapshot && w.headers && stream == 1 && flags == 5 {
+            if !h2::headers(data, false, true, "", status) || status != 0 { return 6; }
+            return 9;
+        }
         if w.headers || stream != 1 || flags != 4 || !h2::headers(data, false, false, "", status) || status >= 0 { return 8; }
         w.headers = true;
     } else if kind == 0 {
@@ -585,4 +592,87 @@ fn move_leader(fd: i64, current: const Status&, target: u64, ms: i64, view: cons
     var attrs: codec_protobuf::Field[>..] = []; var identity = Identity { .. };
     if !fields(reply, attrs) || attrs.len != 1 || attrs[0].number != 1 || attrs[0].wire != 2 || !parse_identity(reply[attrs[0].payload..attrs[0].stop], identity) { return 1; }
     return if identity.cluster == current.node.cluster { 0 } else { 2 };
+}
+
+// SnapshotResponse carries page data followed by one distinct SHA-256 message.
+// A zero remaining_bytes on the last data chunk does not finish the RPC.
+struct Snapshot {
+    bytes: i64    = 0, chunks: i64 = 0, remaining: i64 = 0, version: u8[..64] = "",
+    hash:  u8[32] = [0; 32], sealed: bool = false,
+}
+fn snapshot_chunk(msg: const u8[:], limit: i64, stage: u8[>..]&, state: Snapshot&) -> i64 {
+    if limit < 4096 || limit > 67108864 || msg.len > 65530 || state.sealed || state.bytes != stage.len || state.chunks < 0 || state.chunks > 16384 { return 10; }
+    var attrs: codec_protobuf::Field[>..] = [];
+    if !fields(msg, attrs) { return 1; }
+    var left = 0; var first = 0; var last = 0; var version: u8[..64] = "";
+    for f in attrs {
+        if f.number == 1 && f.wire != 2 { return 1; }
+        if f.number == 2 {
+            if f.wire != 0 || f.bits > 67108864 { return 1; }
+            left = f.bits as i64;
+        }
+        if f.number == 3 {
+            if f.wire != 2 { return 1; }
+            first = f.payload; last = f.stop;
+        }
+        if f.number == 4 {
+            if f.wire != 2 || f.stop - f.payload > 64 { return 1; }
+            for c in msg[f.payload..f.stop] { if c < 33 || c > 126 { return 1; } }
+            version = msg[f.payload..f.stop];
+        }
+    }
+    let data = msg[first..last];
+    if state.chunks > 0 && state.version[..] != version[..] { return 10; }
+    if state.bytes > 0 && state.remaining == 0 {
+        if left != 0 || data.len != 32 || state.bytes > limit || state.bytes % 4096 != 0 { return 10; }
+        let checksum = etcd_sha::sha256(stage);
+        if checksum[..] != data { return 11; }
+        state.hash = checksum; state.sealed = true; return 0;
+    }
+    if data.len < 1 || data.len > 32768 || stage.len + data.len + left > limit || state.chunks >= 16384 { return 10; }
+    if state.bytes == 0 {
+        if state.chunks != 0 || state.remaining != 0 || (data.len + left) % 4096 != 0 { return 10; }
+    } else if state.remaining != data.len + left { return 10; }
+    stage.append(data);
+    state.bytes = stage.len; state.chunks += 1; state.remaining = left; state.version = version;
+    return 0;
+}
+fn snapshot_stream(fd: i64, ms: i64, limit: i64, out: u8[>..]&, receipt: Snapshot&) -> i64 {
+    let until = h2::deadline(ms);
+    if fd <= 0 || until == 0 || limit < 4096 || limit > 67108864 || out.len != 0 { return 1; }
+    var call = etcd_rpc::Call { .. };
+    if etcd_rpc::start_h2(call, fd, "/etcdserverpb.Maintenance/Snapshot", "", 65530, until) != 0 { return 6; }
+    var channel = Watch { fd: fd, .. };
+    var pending = str(""); var stage = str(""); var state = Snapshot { .. };
+    for frame in 65536 {
+        let code = read_frame(channel, until, pending, true);
+        if code == 9 {
+            if !state.sealed || pending.len != 0 { return 10; }
+            stage.append(state.hash);
+            out.append(stage); receipt = state; return 0;
+        }
+        if code != 0 { return code; }
+        var pos = 0;
+        while pending.len - pos >= 5 {
+            if state.sealed || pending[pos] != 0 { return 8; }
+            var size = 0;
+            for j in 4 { size = size * 256 + pending[pos + 1 + j]; }
+            if size > 65530 { return 10; }
+            if pending.len - pos < 5 + size { break; }
+            let rc = snapshot_chunk(pending[pos + 5..pos + 5 + size], limit, stage, state);
+            if rc != 0 { return rc; }
+            pos += 5 + size;
+        }
+        if pos > 0 { let tail = str(pending[pos..]); pending.clear(); pending.append(tail); }
+    }
+    return 10;
+}
+fn save_snapshot(fd: i64, ms: i64, limit: i64, path: const u8[:], receipt: Snapshot&) -> i64 {
+    if path.len == 0 || contains(path, 0) { return 1; }
+    var image = str(""); var tmp = Snapshot { .. };
+    let rc = snapshot_stream(fd, ms, limit, image, tmp);
+    if rc != 0 { return rc; }
+    if !write_file_atomic(path, image) { return 12; }
+    receipt = tmp;
+    return 0;
 }

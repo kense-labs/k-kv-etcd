@@ -37,3 +37,11 @@ revision 是调用方允许的最低响应修订号。成功返回 0 并更新 r
 MemberAdd 用 ID 0 和一个新 peer URL 添加学习者，成功后读取 view.added。MemberUpdate 用现有 ID 和一个 URL 替换 peer 地址。MemberPromote 和 MemberRemove 用现有 ID 和空地址。客户端拒绝晋升未命名的学习者或移除最后一个投票者，追赶进度由服务端裁定。最多 32 个成员，每个成员各 4 个 peer 和 client URL。地址仅检查 HTTP(S) 结构和显式端口，不做 DNS 规范化。
 
 `move_leader(fd, current, target, ms, view)` 由当前主节点发往另一个投票者。成功后需重新读取各节点 Status 确认交接。
+
+## Maintenance/Snapshot
+
+snapshot_stream(fd, ms, limit, out, receipt) 在调用者提供的独立、可信明文连接上请求 etcd v3 快照，调用后由调用者关闭连接。out 必须为空。成功时一次性交付数据页和末尾 32 字节 SHA-256。save_snapshot(fd, ms, limit, path, receipt) 在同样的检查后原子替换文件。发布失败不修改回执。使用独占的目标路径。
+
+limit 为 4096 至 67108864 字节的数据上限，不含摘要。ms 为 1–60000 毫秒的网络期限。限 4096 字节页、每块至多 32768 字节、最多 16384 个数据块和 65536 个 HTTP/2 帧。整份快照在内存中暂存。仅接受未压缩的 gRPC 消息。检查剩余长度递减、版本一致、独立的 SHA-256 消息和 grpc-status 为零的结束头。错误 10 表示快照不完整或字段矛盾，11 表示摘要不符，12 表示文件发布失败。
+
+Snapshot.bytes 不含摘要，chunks 不含摘要消息，version 来自服务端上报的存储版本。snapshot_chunk 只更新暂存区，sealed 仅表示摘要已核对，必须继续检查 gRPC 结束状态。摘要来自同一连接，只能检查完整性。调用者须另行保证来源可信。没有验证 bbolt 全部页结构或直接生成 etcd 成员目录。
