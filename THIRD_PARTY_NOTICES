@@ -1,3 +1,4 @@
+Adapted HTTP/2 and gRPC from https://github.com/kense-labs/k-rpc-grpc at 30efb64ed026592d53faf6cb10405f06338df8c6
 Protobuf parser from https://github.com/kense-labs/k-codec-protobuf at d2842202f9f01fcbc73fb622b8bc03701e2bb080
 MIT License
 

@@ -1,9 +1,12 @@
 namespace kv_etcd;
 import std;
+import net;
+import .internal.etcd_rpc;
+import .internal.h2;
 import .internal.codec_protobuf;
 struct Cursor { revision: i64 = 0, exists: bool = false }
 fn etcd_diagnostic(code: i64) -> const u8[:] {
-    if code == 0 { return "ok"; } if code == 1 { return "bad request or protobuf"; } if code == 2 { return "wrong watch or key"; } if code == 3 { return "canceled or compacted"; } if code == 4 { return "fragment requires reassembly"; } return "stale revision";
+    if code == 0 { return "ok"; } if code == 1 { return "bad request or protobuf"; } if code == 2 { return "wrong watch or key"; } if code == 3 { return "canceled or compacted"; } if code == 4 { return "fragment requires reassembly"; } if code == 5 { return "stale revision"; } if code == 6 { return "RPC failed, reconcile before retry"; } if code == 7 { return "comparison failed"; } return "watch closed or malformed";
 }
 fn fields(s: const u8[:], out: codec_protobuf::Field[>..]&) -> bool {
     var pos = 0; if codec_protobuf::parse_message(s, 0, out, pos) != 0 { return false; }
@@ -19,7 +22,7 @@ fn watch_key(key: const u8[:], id: i64, s: const u8[:], cursor: Cursor&, value: 
     for f in response {
         if f.number == 2 || f.number == 3 || f.number == 4 || f.number == 5 || f.number == 7 {
             if f.wire != 0 { return 1; }
-            if f.number == 2 { watch = f.bits as i64; }
+            if f.number == 2 { if f.bits > 9223372036854775807 { return 1; } watch = f.bits as i64; }
             if (f.number == 4 || f.number == 5) && f.bits != 0 { return 3; }
             if f.number == 7 && f.bits != 0 { return 4; }
         }
@@ -34,7 +37,7 @@ fn watch_key(key: const u8[:], id: i64, s: const u8[:], cursor: Cursor&, value: 
                     let kv = event[item.payload..item.stop]; var parts: codec_protobuf::Field[>..] = []; if !fields(kv, parts) { return 1; }
                     for part in parts {
                         if part.number == 1 { matched = part.wire == 2 && kv[part.payload..part.stop] == key; }
-                        if part.number == 3 { if part.wire != 0 { return 1; } revision = part.bits as i64; }
+                        if part.number == 3 { if part.wire != 0 || part.bits > 9223372036854775807 { return 1; } revision = part.bits as i64; }
                         if part.number == 5 { if part.wire != 2 { return 1; } start = f.payload + item.payload + part.payload; end = f.payload + item.payload + part.stop; }
                     }
                 }
@@ -50,4 +53,227 @@ fn watch_key(key: const u8[:], id: i64, s: const u8[:], cursor: Cursor&, value: 
         value.clear(); value.append(copy); cursor = Cursor { next, present };
     }
     return 0;
+}
+
+fn blob(dst: u8[>..]&, tag: u8, bytes: const u8[:]) {
+    dst.push(tag); codec_protobuf::put(dst, bytes.len as u64); dst.append(bytes);
+}
+fn rpc(fd: i64, method: const u8[:], input: const u8[:], ms: i64, reply: u8[>..]&) -> i64 {
+    if fd <= 0 || ms < 1 || ms > 60000 || input.len > 16379 { return 1; }
+    var status: i64 = -1;
+    let rc = etcd_rpc::unary(fd, str("/etcdserverpb.KV/", method), input, 65530, ms, reply, status);
+    if rc != 0 || status != 0 { return 6; } return 0;
+}
+fn header_revision(data: const u8[:]) -> i64 {
+    var fs: codec_protobuf::Field[>..] = [];
+    if !fields(data, fs) { return 0; }
+    for f in fs { if f.number == 3 && f.wire == 0 && f.bits <= 9223372036854775807 { return f.bits as i64; } }
+    return 0;
+}
+// Entries reference byte offsets in the matching caller-owned response.
+struct Entry { key: i64 = 0, key_end: i64 = 0, value: i64 = 0, value_end: i64 = 0, modified: i64 = 0 }
+fn less(a: const u8[:], b: const u8[:]) -> bool {
+    for i in a.len {
+        if i >= b.len { return false; }
+        if a[i] != b[i] { return a[i] < b[i]; }
+    }
+    return a.len < b.len;
+}
+fn decode_range(key: const u8[:], end: const u8[:], raw: const u8[:], rows: Entry[>..]&, revision: i64&) -> i64 {
+    if key.len == 0 || (end.len != 0 && !less(key, end)) || raw.len > 65530 { return 1; }
+    var fs: codec_protobuf::Field[>..] = []; var offset = 0;
+    if codec_protobuf::parse_message(raw, 0, fs, offset) != 0 { return 1; }
+    var pending: Entry[>..] = []; var rv = 0; var count = 0; var counted = false; var more = false;
+    for f in fs {
+        if f.number == 1 {
+            if f.wire != 2 || rv != 0 { return 1; }
+            rv = header_revision(raw[f.payload..f.stop]); if rv <= 0 { return 1; }
+        } else if f.number == 2 {
+            if f.wire != 2 || pending.len >= 256 { return 1; }
+            var parts: codec_protobuf::Field[>..] = [];
+            if !fields(raw[f.payload..f.stop], parts) { return 1; }
+            var record = Entry { .. };
+            for part in parts {
+                if part.number == 1 {
+                    if part.wire != 2 || part.payload == part.stop { return 1; }
+                    record.key = f.payload + part.payload; record.key_end = f.payload + part.stop;
+                } else if part.number == 3 {
+                    if part.wire != 0 || part.bits > 9223372036854775807 { return 1; }
+                    record.modified = part.bits as i64;
+                } else if part.number == 5 {
+                    if part.wire != 2 { return 1; }
+                    record.value = f.payload + part.payload; record.value_end = f.payload + part.stop;
+                }
+            }
+            if record.key == 0 || record.modified <= 0 { return 1; }
+            let actual = raw[record.key..record.key_end];
+            if end.len == 0 { if actual != key { return 2; } }
+            else if less(actual, key) || !less(actual, end) { return 2; }
+            if pending.len > 0 {
+                let prev = pending[pending.len - 1];
+                if !less(raw[prev.key..prev.key_end], actual) { return 1; }
+            }
+            pending.push(record);
+        } else if f.number == 3 {
+            if more || f.wire != 0 || f.bits != 0 { return 1; } more = true;
+        } else if f.number == 4 {
+            if counted || f.wire != 0 || f.bits > 256 { return 1; }
+            count = f.bits as i64; counted = true;
+        }
+    }
+    if rv <= 0 || count != pending.len { return 1; }
+    if rv < revision { return 5; }
+    for record in pending { if record.modified > rv { return 1; } }
+    rows.clear(); rows.append(pending); revision = rv; return 0;
+}
+fn scan(fd: i64, key: const u8[:], end: const u8[:], ms: i64, rows: Entry[>..]&, raw: u8[>..]&, revision: i64&) -> i64 {
+    if key.len == 0 || key.len > 4096 || end.len > 4096 || (end.len > 0 && !less(key, end)) { return 1; }
+    var input = str(""); blob(input, 10, key); if end.len > 0 { blob(input, 18, end); }
+    input.append("\x18\x80\x02");
+    var reply = str(""); let rc = rpc(fd, "Range", input, ms, reply); if rc != 0 { return rc; }
+    let status = decode_range(key, end, reply, rows, revision); if status != 0 { return status; }
+    raw.clear(); raw.append(reply); return 0;
+}
+fn mutation(fd: i64, method: const u8[:], input: const u8[:], ms: i64, revision: i64&) -> i64 {
+    var reply = str(""); let rc = rpc(fd, method, input, ms, reply); if rc != 0 { return rc; }
+    var fs: codec_protobuf::Field[>..] = []; var off = 0;
+    if codec_protobuf::parse_message(reply, 0, fs, off) != 0 { return 1; }
+    var rv = 0; var success = false; var flag = false; var writes = 0;
+    for f in fs {
+        if f.number == 1 {
+            if rv != 0 || f.wire != 2 { return 1; }
+            rv = header_revision(reply[f.payload..f.stop]); if rv == 0 { return 1; }
+        } else if method == "Txn" && f.number == 2 {
+            if flag || f.wire != 0 || f.bits > 1 { return 1; }
+            flag = true; success = f.bits == 1;
+        } else if method == "Txn" && f.number == 3 {
+            var op: codec_protobuf::Field[>..] = [];
+            if f.wire != 2 || !fields(reply[f.payload..f.stop], op) || op.len != 1 || op[0].number != 2 || op[0].wire != 2 { return 1; }
+            writes += 1;
+        }
+    }
+    if rv == 0 { return 1; } if rv < revision { return 5; }
+    if method == "Txn" {
+        if !success { return if writes == 0 { 7 } else { 1 }; }
+        if writes != 2 { return 1; }
+    }
+    revision = rv; return 0;
+}
+fn put_key(fd: i64, key: const u8[:], value: const u8[:], ms: i64, revision: i64&) -> i64 {
+    if key.len == 0 || key.len > 4096 || value.len > 16370 { return 1; }
+    var msg = str(""); blob(msg, 10, key); blob(msg, 18, value); return mutation(fd, "Put", msg, ms, revision);
+}
+fn delete_key(fd: i64, key: const u8[:], ms: i64, revision: i64&) -> i64 {
+    if key.len == 0 || key.len > 4096 { return 1; }
+    var msg = str(""); blob(msg, 10, key); return mutation(fd, "DeleteRange", msg, ms, revision);
+}
+fn compact(fd: i64, through: i64, ms: i64, revision: i64&) -> i64 {
+    if through < 1 { return 1; }
+    var msg = str("\x08"); codec_protobuf::put(msg, through as u64); return mutation(fd, "Compact", msg, ms, revision);
+}
+fn write_op(dst: u8[>..]&, key: const u8[:], value: const u8[:]) {
+    var put = str(""); blob(put, 10, key); blob(put, 18, value);
+    var op = str(""); blob(op, 18, put); blob(dst, 18, op);
+}
+fn compare_pair(fd: i64, key: const u8[:], expected: i64, value: const u8[:], other: const u8[:], second: const u8[:], ms: i64, revision: i64&) -> i64 {
+    if key.len == 0 || key.len > 4096 || other.len == 0 || other.len > 4096 || key == other || expected < 0 || value.len > 16370 || second.len > 16370 { return 1; }
+    var compare = str("\x10\x02"); blob(compare, 26, key); compare.push(48); codec_protobuf::put(compare, expected as u64);
+    var msg = str(""); blob(msg, 10, compare); write_op(msg, key, value); write_op(msg, other, second);
+    return mutation(fd, "Txn", msg, ms, revision);
+}
+
+// One live bidirectional Watch stream per fresh, caller-owned connection.
+// On any nonzero return discard the stream and close its socket.
+struct Watch {
+    fd:        i64 = 0, key: u8[..4096] = "", settings: bool = false, headers: bool = false, created: bool = false,
+    compacted: i64 = 0,
+}
+fn start_watch(fd: i64, key: const u8[:], from: i64, ms: i64, w: Watch&) -> i64 {
+    let until = h2::deadline(ms);
+    if fd <= 0 || key.len == 0 || key.len > 4096 || from < 1 || until == 0 || w.fd != 0 { return 1; }
+    var create = str(""); blob(create, 10, key); create.push(24); codec_protobuf::put(create, from as u64);
+    create.append("\x38\x01");
+    var request = str(""); blob(request, 10, create); var packet = str(""); var wire = str("");
+    if etcd_rpc::encode(request, 16379, packet) != 0 || !h2::request_bytes("/etcdserverpb.Watch/Watch", packet, wire, false) { return 1; }
+    if !h2::send(fd, until, wire) { return 6; }
+    w = Watch { fd, key, .. }; return 0;
+}
+fn read_frame(w: Watch&, until: i64, pending: u8[>..]&) -> i64 {
+    var h = str(""); if !h2::read_exact(w.fd, until, 9, h) { return 6; }
+    let n = (h[0] as i64) * 65536 + (h[1] as i64) * 256 + h[2];
+    let kind = h[3]; let flags = h[4]; let stream = h[8];
+    if n > 16384 || h[5] != 0 || h[6] != 0 || h[7] != 0 || stream > 1 || (!w.settings && kind != 4) { return 8; }
+    var data = str(""); if !h2::read_exact(w.fd, until, n, data) { return 6; }
+    var ack = str("");
+    if kind == 4 {
+        if stream != 0 || n % 6 != 0 { return 8; }
+        if (flags & 1) != 0 { return if w.settings && n == 0 { 0 } else { 8 }; }
+        for j in n / 6 {
+            let pos = j * 6; let id = (data[pos] as i64) * 256 + data[pos + 1];
+            var v = 0; for k in 4 { v = v * 256 + data[pos + 2 + k]; }
+            if id == 2 || (id == 4 && v > 2147483647) || (id == 5 && (v < 16384 || v > 16777215)) { return 8; }
+        }
+        h2::frame(ack, 4, 1, 0, ""); w.settings = true;
+    } else if kind == 6 {
+        if stream != 0 || n != 8 { return 8; }
+        if (flags & 1) == 0 { h2::frame(ack, 6, 1, 0, data); }
+    } else if kind == 8 {
+        if n != 4 || ((data[0] & 127) == 0 && data[1] == 0 && data[2] == 0 && data[3] == 0) { return 8; }
+    } else if kind == 1 {
+        var status: i64 = -1;
+        if w.headers || stream != 1 || flags != 4 || !h2::headers(data, false, false, "", status) || status >= 0 { return 8; }
+        w.headers = true;
+    } else if kind == 0 {
+        if !w.headers || stream != 1 || flags != 0 { return 8; }
+        pending.append(data);
+        if n > 0 {
+            var credit = str("\0\0"); credit.push((n >> 8) as u8); credit.push((n & 255) as u8);
+            h2::frame(ack, 8, 0, 0, credit); h2::frame(ack, 8, 0, 1, credit);
+        }
+    } else if kind < 10 { return 8; }
+    if ack.len > 0 && !h2::send(w.fd, until, ack) { return 6; }
+    return 0;
+}
+fn consume_watch(w: Watch&, message: const u8[:], cursor: Cursor&, value: u8[>..]&) -> i64 {
+    var fs: codec_protobuf::Field[>..] = []; if !fields(message, fs) { return 1; }
+    var created = false; var event = false; var compacted = 0; var canceled = false; var matched = false;
+    for f in fs {
+        if f.number == 2 { matched = f.wire == 0 && f.bits == 1; }
+        if f.number == 3 || f.number == 4 {
+            if f.wire != 0 || f.bits > 1 { return 1; }
+            if f.number == 3 { created = f.bits == 1; } else { canceled = f.bits == 1; }
+        }
+        if f.number == 5 { if f.wire != 0 || f.bits > 9223372036854775807 { return 1; } compacted = f.bits as i64; }
+        if f.number == 11 { event = true; }
+    }
+    if !matched { return 2; }
+    if canceled || compacted > 0 { w.compacted = compacted; return 3; }
+    if created == w.created || (created && event) { return 8; }
+    let rc = watch_key(w.key, 1, message, cursor, value);
+    if rc == 0 { w.created = true; }
+    return rc;
+}
+fn next_watch(w: Watch&, ms: i64, pending: u8[>..]&, cursor: Cursor&, value: u8[>..]&) -> i64 {
+    let until = h2::deadline(ms); if w.fd <= 0 || until == 0 { return 1; }
+    for i in 1024 {
+        if pending.len >= 5 {
+            if pending[0] != 0 { return 8; }
+            var length = 0; for j in 4 { length = length * 256 + pending[1 + j]; }
+            if length > 4194304 { return 8; }
+            if pending.len >= 5 + length {
+                let rc = consume_watch(w, pending[5..5 + length], cursor, value);
+                if rc != 0 { return rc; }
+                let tail = str(pending[5 + length..]); pending.clear(); pending.append(tail); return 0;
+            }
+        }
+        let rc = read_frame(w, until, pending); if rc != 0 { return rc; }
+    }
+    return 8;
+}
+// Recover at the Range header revision, including when the key is absent.
+fn refresh(fd: i64, key: const u8[:], ms: i64, cursor: Cursor&, value: u8[>..]&) -> i64 {
+    var rows: Entry[>..] = []; var raw = str(""); var revision = cursor.revision;
+    let rc = scan(fd, key, "", ms, rows, raw, revision); if rc != 0 { return rc; }
+    value.clear(); if rows.len == 1 { value.append(raw[rows[0].value..rows[0].value_end]); }
+    cursor = Cursor { revision, rows.len == 1 }; return 0;
 }

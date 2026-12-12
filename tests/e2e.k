@@ -1,4 +1,5 @@
 import std;
+import net;
 import kv_etcd from "..";
 fn main() {
     let put = "\x5a\x0a\x12\x08\x0a\x01k\x18\x01\x2a\x01v";
@@ -15,5 +16,30 @@ fn main() {
         assert(kv_etcd::watch_key("k", 0, del, c, b) == 0 && !c.exists && b.len == 0 && c.revision == 3);
         assert(kv_etcd::watch_key("k", 0, put, c, b) == 5 && !c.exists);
     }
+    transport(); range_checks();
     print("E2E OK");
+}
+fn transport() {
+    let l = net::listen_tcp("127.0.0.1", 0); assert(l > 0); defer net::close(l);
+    let fd = net::connect_tcp("127.0.0.1", net::local_port(l), 1000); assert(fd > 0); defer net::close(fd);
+    let peer = net::accept(l, 1000); assert(peer > 0); defer net::close(peer);
+    var w = kv_etcd::Watch { .. }; var pending = str(""); var c = kv_etcd::Cursor { .. }; var out = str("prior");
+    assert(kv_etcd::start_watch(fd, "k", 1, 1000, w) == 0);
+    // One gRPC header split over DATA frames, followed by a coalesced event.
+    let headers = "\0\0\0\x04\0\0\0\0\0\0\0\x0e\x01\x04\0\0\0\x01\x88\x5f\x8b\x1d\x75\xd0\x62\x0d\x26\x3d\x4c\x4d\x65\x64";
+    let a = "\0\0\x02\0\0\0\0\0\x01\0\0";
+    let b = "\0\0\x1a\0\0\0\0\0\x01\0\0\x04\x10\x01\x18\x01\0\0\0\0\x0e\x10\x01\x5a\x0a\x12\x08\x0a\x01k\x18\x01\x2a\x01v";
+    assert(net::write_all(peer, str(headers, a, b)));
+    assert(kv_etcd::next_watch(w, 1000, pending, c, out) == 0 && w.created && c.revision == 0 && pending.len == 19);
+    assert(kv_etcd::next_watch(w, 1000, pending, c, out) == 0 && c.revision == 1 && out[..] == "v" && pending.len == 0);
+    assert(net::write_all(peer, "\0\0\x04\0\0\0\0\0\x01\0\0\0\0") && net::shutdown_write(peer));
+    assert(kv_etcd::next_watch(w, 1000, pending, c, out) == 6 && c.revision == 1 && out[..] == "v");
+}
+fn range_checks() {
+    let raw = "\x0a\x02\x18\x07\x12\x05\x0a\x01a\x18\x02\x12\x08\x0a\x01b\x18\x03\x2a\x01x\x20\x02";
+    var rows: kv_etcd::Entry[>..] = []; var revision = 1;
+    assert(kv_etcd::decode_range("a", "c", raw, rows, revision) == 0 && rows.len == 2 && revision == 7);
+    assert(kv_etcd::decode_range("a", "b", raw, rows, revision) == 2 && rows.len == 2 && revision == 7);
+    assert(kv_etcd::decode_range("a", "c", str(raw, "\x20\x02"), rows, revision) == 1 && rows.len == 2 && revision == 7);
+    assert(kv_etcd::decode_range("a", "", "\x0a\x02\x18\x08", rows, revision) == 0 && rows.len == 0 && revision == 8);
 }
