@@ -422,3 +422,167 @@ fn read_cluster(nodes: const Endpoint[:], key: const u8[:], ms: i64, point: Read
     }
     return last;
 }
+
+// etcd Cluster v3. URLs are advertised metadata, never followed automatically.
+struct Member {
+    id:      u64          = 0, name: u8[..255] = "", learner: bool = false,
+    peers:   u8[..512][4] = [default<u8[..512]>(); 4], peer_count: i64 = 0,
+    clients: u8[..512][4] = [default<u8[..512]>(); 4], client_count: i64 = 0,
+}
+root struct Membership { source: Identity = Identity { .. }, members: Member[>..] = [], added: u64 = 0 }
+fn member_index(view: const Membership&, id: u64) -> i64 {
+    for i in view.members.len { if view.members[i].id == id { return i; } }
+    return -1;
+}
+fn member_url(url: const u8[:]) -> bool {
+    if url.len > 512 { return false; }
+    let prefix = if starts_with(url, "http://") { 7 } else if starts_with(url, "https://") { 8 } else { 0 };
+    if prefix == 0 || url.len <= prefix + 2 { return false; }
+    var split = -1;
+    for i in prefix..url.len {
+        let c = url[i];
+        if c <= 32 || c >= 127 || c == 47 || c == 64 || c == 63 || c == 35 { return false; }
+        if c == 58 { split = i; }
+    }
+    if split <= prefix || split == url.len - 1 { return false; }
+    let host = url[prefix..split];
+    if host[0] == 91 {
+        if host.len < 4 || host[host.len - 1] != 93 || !contains(host, 58) { return false; }
+    } else if contains(host, 58) || contains(host, 91) || contains(host, 93) { return false; }
+    var port = 0;
+    for c in url[split + 1..] {
+        if c < 48 || c > 57 { return false; }
+        port = port * 10 + (c - 48); if port > 65535 { return false; }
+    }
+    return port > 0;
+}
+fn decode_member(raw: const u8[:], result: Member&) -> bool {
+    var fs: codec_protobuf::Field[>..] = []; var pos = 0;
+    if codec_protobuf::parse_message(raw, 0, fs, pos) != 0 { return false; }
+    var m = Member { .. }; var named = false; var role = false;
+    for f in fs {
+        if f.number == 1 {
+            if m.id != 0 || f.wire != 0 || f.bits == 0 { return false; } m.id = f.bits;
+        } else if f.number == 2 {
+            if named || f.wire != 2 || f.stop - f.payload > 255 || contains(raw[f.payload..f.stop], 0) { return false; }
+            named = true; m.name = raw[f.payload..f.stop];
+        } else if f.number == 3 || f.number == 4 {
+            let url = raw[f.payload..f.stop]; if f.wire != 2 || !member_url(url) { return false; }
+            if f.number == 3 {
+                if m.peer_count >= 4 { return false; }
+                for i in m.peer_count { if m.peers[i][..] == url { return false; } }
+                m.peers[m.peer_count] = url; m.peer_count += 1;
+            } else {
+                if m.client_count >= 4 { return false; }
+                for i in m.client_count { if m.clients[i][..] == url { return false; } }
+                m.clients[m.client_count] = url; m.client_count += 1;
+            }
+        } else if f.number == 5 {
+            if role || f.wire != 0 || f.bits > 1 { return false; }
+            role = true; m.learner = f.bits == 1;
+        }
+    }
+    if m.id == 0 || m.peer_count == 0 { return false; }
+    result = m; return true;
+}
+fn member_request(method: const u8[:], id: u64, peer: const u8[:], view: const Membership&, out: u8[>..]&) -> bool {
+    var msg = str("");
+    if method == "MemberList" {
+        if id != 0 || peer.len != 0 { return false; } msg.append("\x08\x01");
+    } else {
+        if view.source.cluster == 0 || view.members.len < 1 || view.members.len > 32 { return false; }
+        for m in view.members {
+            if m.id == 0 || m.peer_count < 1 || m.peer_count > 4 || m.client_count < 0 || m.client_count > 4 { return false; }
+        }
+        let index = member_index(view, id);
+        if method == "MemberAdd" || method == "MemberUpdate" {
+            if !member_url(peer) { return false; }
+            for m in view.members {
+                if m.id != id { for i in m.peer_count { if m.peers[i][..] == peer { return false; } } }
+            }
+        } else if peer.len > 0 { return false; }
+        if method == "MemberAdd" {
+            if id != 0 || view.members.len == 32 { return false; }
+            blob(msg, 10, peer); msg.append("\x10\x01");
+        } else {
+            if id == 0 || index < 0 { return false; }
+            msg.push(8); codec_protobuf::put(msg, id);
+            if method == "MemberPromote" {
+                if !view.members[index].learner || view.members[index].name.len == 0 { return false; }
+            } else if method == "MemberRemove" {
+                var remaining = 0;
+                for m in view.members { if !m.learner && m.id != id { remaining += 1; } }
+                if remaining == 0 { return false; }
+            } else if method == "MemberUpdate" { blob(msg, 18, peer); }
+            else { return false; }
+        }
+    }
+    out.clear(); out.append(msg); return true;
+}
+fn accept_members(method: const u8[:], id: u64, peer: const u8[:], raw: const u8[:], view: Membership&) -> i64 {
+    var request = str(""); if raw.len > 65530 || !member_request(method, id, peer, view, request) { return 1; }
+    var fs: codec_protobuf::Field[>..] = []; var pos = 0;
+    if codec_protobuf::parse_message(raw, 0, fs, pos) != 0 { return 1; }
+    var source = Identity { .. }; var added = Member { .. }; var pending: Member[>..] = []; var voters = 0;
+    let add = method == "MemberAdd";
+    for f in fs {
+        if f.number == 1 {
+            if source.cluster != 0 || f.wire != 2 || !parse_identity(raw[f.payload..f.stop], source) { return 1; }
+        } else if add && f.number == 2 {
+            if added.id != 0 || f.wire != 2 || !decode_member(raw[f.payload..f.stop], added) { return 1; }
+        } else if f.number == (if add { 3 } else { 2 }) {
+            var item = Member { .. };
+            if pending.len == 32 || f.wire != 2 || !decode_member(raw[f.payload..f.stop], item) { return 1; }
+            for m in pending {
+                if m.id == item.id { return 1; }
+                for i in m.peer_count { for j in item.peer_count { if m.peers[i][..] == item.peers[j][..] { return 1; } } }
+            }
+            if !item.learner { voters += 1; } pending.push(item);
+        }
+    }
+    if voters == 0 || source.cluster == 0 { return 1; }
+    if view.source.cluster != 0 && source.cluster != view.source.cluster { return 2; }
+    if source.term < view.source.term { return 5; }
+    var present = false;
+    for m in pending { if m.id == source.member { present = true; } }
+    if !present && !(method == "MemberRemove" && source.member == id) { return 1; }
+    if method != "MemberList" {
+        if add && (added.id == 0 || !added.learner || added.peer_count != 1 || added.peers[0][..] != peer || member_index(view, added.id) >= 0) { return 1; }
+        let delta = if add { 1 } else if method == "MemberRemove" { -1 } else { 0 };
+        if pending.len != view.members.len + delta { return 1; }
+        for m in pending {
+            if add && m.id == added.id {
+                if !m.learner || m.peer_count != 1 || m.peers[0][..] != peer { return 1; }
+                continue;
+            }
+            let old = member_index(view, m.id); if old < 0 || (method == "MemberRemove" && m.id == id) { return 1; }
+            if m.learner != (view.members[old].learner && !(method == "MemberPromote" && m.id == id)) { return 1; }
+            if method == "MemberUpdate" && m.id == id {
+                if m.peer_count != 1 || m.peers[0][..] != peer { return 1; }
+            } else {
+                if m.peer_count != view.members[old].peer_count { return 1; }
+                for j in m.peer_count { if m.peers[j][..] != view.members[old].peers[j][..] { return 1; } }
+            }
+        }
+    }
+    view.source = source; view.added = added.id; view.members.clear(); view.members.append(pending); return 0;
+}
+fn membership_rpc(fd: i64, method: const u8[:], id: u64, peer: const u8[:], ms: i64, view: Membership&) -> i64 {
+    var msg = str(""); if fd <= 0 || ms < 1 || ms > 60000 || !member_request(method, id, peer, view, msg) { return 1; }
+    var reply = str(""); var status = -1;
+    if etcd_rpc::unary(fd, str("/etcdserverpb.Cluster/", method), msg, 65530, ms, reply, status) != 0 || status != 0 { return 6; }
+    return accept_members(method, id, peer, reply, view);
+}
+fn move_leader(fd: i64, current: const Status&, target: u64, ms: i64, view: const Membership&) -> i64 {
+    let index = member_index(view, target);
+    if fd <= 0 || ms < 1 || ms > 60000 || index < 0 || view.members[index].learner || view.members[index].name.len == 0 { return 1; }
+    if current.node.cluster == 0 || current.node.cluster != view.source.cluster || current.node.term < view.source.term || current.learner || current.leader == target || current.node.member != current.leader || member_index(view, current.leader) < 0 { return 1; }
+    var request = str("\x08"); codec_protobuf::put(request, target);
+    var reply = str(""); var status = -1;
+    if etcd_rpc::unary(fd, "/etcdserverpb.Maintenance/MoveLeader", request, 65530, ms, reply, status) != 0 || status != 0 { return 6; }
+    // A successful RPC still needs a fresh Status quorum before using the target.
+    if reply.len == 0 { return 0; }
+    var attrs: codec_protobuf::Field[>..] = []; var identity = Identity { .. };
+    if !fields(reply, attrs) || attrs.len != 1 || attrs[0].number != 1 || attrs[0].wire != 2 || !parse_identity(reply[attrs[0].payload..attrs[0].stop], identity) { return 1; }
+    return if identity.cluster == current.node.cluster { 0 } else { 2 };
+}

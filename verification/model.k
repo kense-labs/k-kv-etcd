@@ -54,6 +54,7 @@ fn main() {
     for i in 864 { txn(i); }
     for i in 336 { read_point(i); }
     for i in 144 { member(i); }
+    for i in 480 { membership(i); }
 }
 // Short, independent protobuf fixtures. Range failure distinguishes a missing
 // key from an existing key whose last write was at revision one.
@@ -122,4 +123,54 @@ fn member(i: i64) {
     let post = if want { state.leader == (if fault == 0 { 4 } else { 9 }) && state.applied == (applied as u64) && state.committed == (commit as u64) && state.learner == (learner == 1) && state.node.cluster == 1 && state.node.term == 3 && state.node.member == 9 && state.node.revision == 2 }
         else { state.leader == 42 && state.applied == 7 && state.node.cluster == 0 && !state.learner };
     law(1794 + i, want, ok, post);
+}
+
+fn tagged(out: u8[>..]&, tag: u8, bytes: const u8[:]) {
+    out.push(tag); out.push(bytes.len as u8); out.append(bytes);
+}
+fn membership(i: i64) {
+    let which = i % 5; let cluster = 1 + i / 5 % 2; let term = 1 + i / 10 % 3;
+    let fault = i / 30;
+    let methods = ["MemberList", "MemberAdd", "MemberPromote", "MemberUpdate", "MemberRemove"];
+    let method = methods[which]; let id: u64 = if which < 2 { 0 } else { 2 };
+    let peer = if which == 1 { "http://b:2" } else if which == 3 { "http://c:3" } else { "" };
+    var view = kv_etcd::Membership { .. }; view.source = kv_etcd::Identity { 1, 1, 2, 0 }; view.added = 99;
+    var a = kv_etcd::Member { 1, "a", false, .. }; a.peers[0] = "http://a:1"; a.peer_count = 1; view.members.push(a);
+    if which >= 2 {
+        var b = kv_etcd::Member { 2, "b", which == 2, .. }; b.peers[0] = "http://b:2"; b.peer_count = 1; view.members.push(b);
+    }
+    var msg = str("\x0a\x06\x08"); msg.push(cluster as u8); msg.append("\x10\x01\x20"); msg.push(term as u8);
+    var one = str("\x08\x01\x12\x01a\x1a\x0ahttp://a:1");
+    var two = str("\x08\x02\x12\x01b\x1a\x0a"); two.append(if which == 3 { "http://c:3" } else { "http://b:2" });
+    if which == 1 { two.append("\x28\x01"); tagged(msg, 18, two); }
+    if fault == 1 { one[1] = 0; }
+    if fault == 2 { one.append("\x08\x01"); }
+    if fault == 3 { one.append("\x28\x02"); }
+    if fault == 4 { one[16] = 48; }
+    if fault == 5 { one.append("\x1a\x0ahttp://a:1"); }
+    if fault == 6 { one.append("\x20\x01"); }
+    if fault == 7 { msg[5] = 9; }
+    if fault == 8 { msg.append("\x0a\0"); }
+    if fault == 9 { one.append("\x12\0"); }
+    if fault == 10 { one[7] = 0; }
+    if fault == 11 { one.append("\x28\x01"); }
+    if fault == 12 && which != 4 { two[1] = 1; }
+    if fault == 13 && which != 4 { two[11] = 0; }
+    if fault == 14 && which != 4 { two.append("\x28\x01"); }
+    let tag: u8 = if which == 1 { 26 } else { 18 };
+    tagged(msg, tag, one);
+    if which != 4 || fault == 12 || fault == 13 || fault == 14 { tagged(msg, tag, two); }
+    if fault == 15 { msg.pop(); }
+    let old = view.members.len;
+    let ok = kv_etcd::accept_members(method, id, peer, msg, view) == 0;
+    let want = cluster == 1 && term >= 2 && (fault == 0 || (which == 0 && (fault == 11 || fault == 14)));
+    var safe = view.source.cluster == 1 && view.source.member == 1 && view.members.len >= 1 && view.members[0].id == 1;
+    if want {
+        safe = safe && view.source.term == (term as u64) && view.added == (if which == 1 { 2 } else { 0 }) && view.members.len == (if which == 4 { 1 } else { 2 });
+        if which != 4 { safe = safe && view.members[1].id == 2 && view.members[1].learner == (which == 1 || fault == 14) && view.members[1].peers[0][..] == (if which == 3 { "http://c:3" } else { "http://b:2" }); }
+    } else {
+        safe = safe && view.source.term == 2 && view.added == 99 && view.members.len == old && !view.members[0].learner && view.members[0].peers[0][..] == "http://a:1";
+        if old == 2 { safe = safe && view.members[1].learner == (which == 2) && view.members[1].peers[0][..] == "http://b:2"; }
+    }
+    law(1938 + i, want, ok, safe);
 }

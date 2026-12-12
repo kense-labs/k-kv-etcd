@@ -29,3 +29,11 @@ revision 是调用方允许的最低响应修订号。成功返回 0 并更新 r
 `read_cluster(nodes, key, ms, point, value)` 依次访问 1 至 32 个可信明文 Endpoint。调用方预先在 ReadPoint.cluster 指定非零集群标识，term 和 revision 是允许的最小任期和修订号。每个端点各尝试一次普通线性一致 Range。每次连接和每次 RPC 分别使用 ms 毫秒上限，整个调用没有统一时限。库负责关闭这些连接。不会重试写入。
 
 成功时发布成员、任期、响应修订号、键的修改修订号和从零开始的端点下标，替换 value。modified 为 0 表示键不存在，正数且 value 为空表示空值。所有端点均失败时保留 point 和 value，返回最后一次已解码候选的错误码。没有可解码响应时返回 6，输入非法返回 1。集群标识仅用于检查意外混用，不能替代 TLS 和对端认证。
+
+### 成员管理
+
+每次调用 `membership_rpc(fd, method, id, peer, ms, view)` 使用到可信集群的新明文连接。先用 MemberList、ID 0 和空地址取得线性一致的列表。可预置 view.source.cluster 拒绝其他集群的回复。回复校验发生在请求发送之后，调用方须事先确认目标。失败保留原视图，结果不明时重新查询，避免盲目重试变更。
+
+MemberAdd 用 ID 0 和一个新 peer URL 添加学习者，成功后读取 view.added。MemberUpdate 用现有 ID 和一个 URL 替换 peer 地址。MemberPromote 和 MemberRemove 用现有 ID 和空地址。客户端拒绝晋升未命名的学习者或移除最后一个投票者，追赶进度由服务端裁定。最多 32 个成员，每个成员各 4 个 peer 和 client URL。地址仅检查 HTTP(S) 结构和显式端口，不做 DNS 规范化。
+
+`move_leader(fd, current, target, ms, view)` 由当前主节点发往另一个投票者。成功后需重新读取各节点 Status 确认交接。

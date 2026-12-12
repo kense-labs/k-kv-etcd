@@ -2,6 +2,7 @@ import std;
 import net;
 import kv_etcd from "..";
 fn main() {
+    member_checks();
     cluster_reads();
     conditional();
     let put = "\x5a\x0a\x12\x08\x0a\x01k\x18\x01\x2a\x01v";
@@ -83,4 +84,29 @@ fn cluster_reads() {
     let invalid = [kv_etcd::Endpoint { "127.0.0.1", 0 }];
     assert(kv_etcd::read_cluster(invalid, "k", 100, point, value) == 1);
     assert(point.revision == 9 && point.modified == 6 && point.term == 7 && point.member == state.node.member && value[..] == "keep");
+}
+fn member_checks() {
+    let high = "\xff\xff\xff\xff\xff\xff\xff\xff\xff\x01";
+    var msg = str("\x0a\x06\x08\x01\x10\x01\x20\x02");
+    kv_etcd::blob(msg, 18, "\x08\x01\x12\x01a\x1a\x0ahttp://a:1");
+    var item = str("\x08"); item.append(high); item.append("\x1a\x0ahttp://b:2\x1a\x0ahttp://c:3\x28\x01");
+    kv_etcd::blob(msg, 18, item);
+    var view = kv_etcd::Membership { .. };
+    assert(kv_etcd::accept_members("MemberList", 0, "", msg, view) == 0);
+    let id: u64 = 18446744073709551615;
+    assert(view.members.len == 2 && view.members[1].id == id && view.members[1].peer_count == 2);
+    var out = str("old");
+    assert(!kv_etcd::member_request("MemberRemove", 1, "", view, out));
+    assert(!kv_etcd::member_request("MemberPromote", id, "", view, out));
+    assert(!kv_etcd::member_request("MemberPromote", 3, "", view, out));
+    assert(!kv_etcd::member_request("MemberAdd", 0, "http://c:3", view, out));
+    assert(!kv_etcd::member_request("MemberUpdate", id, "http://b:65536", view, out) && out[..] == "old");
+    msg[3] = 2;
+    assert(kv_etcd::accept_members("MemberList", 0, "", msg, view) == 2);
+    msg[3] = 1;
+    for i in 2 { let duplicate = if i == 0 { "\x08\x01\x1a\x0ahttp://d:4" } else { "\x08\x03\x1a\x0ahttp://c:3" };
+        var bad = str(msg); kv_etcd::blob(bad, 18, duplicate);
+        assert(kv_etcd::accept_members("MemberList", 0, "", bad, view) != 0);
+        assert(view.source.cluster == 1 && view.members.len == 2 && view.members[1].id == id && view.members[1].learner);
+    }
 }
